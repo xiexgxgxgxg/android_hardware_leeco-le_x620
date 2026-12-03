@@ -9,6 +9,8 @@ LOCAL_SRC_FILES := \
 LOCAL_C_INCLUDES := \
 	$(LOCAL_PATH)/include
 
+LOCAL_HEADER_LIBRARIES := libnativewindow_headers
+
 LOCAL_SHARED_LIBRARIES := \
 	libhardware \
 	libcutils \
