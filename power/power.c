@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#define LOG_TAG "MTK PowerHAL"
 #include <errno.h>
 #include <string.h>
 #include <sys/types.h>
@@ -31,7 +32,6 @@
 #include <hardware/power.h>
 //#include "power-feature.h"
 
-#define LOG_TAG "MTK PowerHAL"
 
 enum {
     PROFILE_POWER_SAVE,
@@ -39,7 +39,6 @@ enum {
     PROFILE_HIGH_PERFORMANCE,
 };
 
-#define POWER_NR_OF_SUPPORTED_PROFILES 3
 
 //#define POWER_PROFILE_PROPERTY  "sys.perf.profile"
 //#define POWER_SAVE_PROP         "0"
@@ -146,27 +145,10 @@ static void set_power_profile(int profile)
 
 
 static void power_hint(struct power_module *module __unused, power_hint_t hint,
-                void *data __unused)
+                void *data)
 {
-    switch (hint) {
-      case POWER_HINT_SET_PROFILE:
-	  set_power_profile(*(int32_t *)data);
-      default:
-	  break;
-    }
-}
-
-static void set_feature(struct power_module *module __unused,
-                feature_t feature, int state)
-{
-    //set_device_specific_feature(module, feature, state);
-}
-
-static int get_feature(struct power_module *module __unused, feature_t feature)
-{
-    if (feature == POWER_FEATURE_SUPPORTED_PROFILES)
-        return POWER_NR_OF_SUPPORTED_PROFILES;
-    return -1;
+    if (hint == POWER_HINT_LOW_POWER)
+        set_power_profile(data ? PROFILE_POWER_SAVE : PROFILE_BALANCED);
 }
 
 static struct hw_module_methods_t power_module_methods = {
@@ -187,6 +169,4 @@ struct power_module HAL_MODULE_INFO_SYM = {
     .init = power_init,
     .setInteractive = power_set_interactive,
     .powerHint = power_hint,
-    .setFeature = set_feature,
-    .getFeature = get_feature
 };
