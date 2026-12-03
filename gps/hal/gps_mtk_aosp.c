@@ -418,7 +418,6 @@ const char* gps_native_thread = "GPS NATIVE THREAD";
 static GpsCallbacks_mtk callback_backup_mtk;
 static GpsMeasurementCallbacks measurement_callbacks;
 static GpsNavigationMessageCallbacks navigation_callbacks;
-static int start_flag = 0;
    // for different SV parse
 typedef enum{
     GPS_SV = 0,
@@ -452,22 +451,22 @@ static int gps_mode = -1;
 typedef struct {
     int sock;
 } MTK_GPS;
-static void measurement_callback(GpsData* data) {
+static void measurement_callback(GpsData* data __unused) {
     DBG("measurement_callback is called");
 }
 
 GpsMeasurementCallbacks sGpsMeasurementCallbacks = {
-    sizeof(GpsMeasurementCallbacks),
-    measurement_callback,
+    .size = sizeof(GpsMeasurementCallbacks),
+    .measurement_callback = measurement_callback,
 };
 
-static void navigation_message_callback(GpsNavigationMessage* message) {
+static void navigation_message_callback(GpsNavigationMessage* message __unused) {
     DBG("navigation_message_callback is called");
 }
 
 GpsNavigationMessageCallbacks sGpsNavigationMessageCallbacks = {
-    sizeof(GpsNavigationMessageCallbacks),
-    navigation_message_callback,
+    .size = sizeof(GpsNavigationMessageCallbacks),
+    .navigation_message_callback = navigation_message_callback,
 };
 /*****************************************************************************/
 
@@ -533,8 +532,9 @@ static HAL_AT_TEST_T hal_test_data = {
 };
 #endif
 
+#ifdef GPS_AT_COMMAND
 static time_t start_time;
-static time_t end_time;
+#endif
 #ifdef GPS_AT_COMMAND
 int* Dev_CNr = NULL;
 int prn[32] = {0};
@@ -721,7 +721,7 @@ static void mtk_gps_update_location(nlp_context * location)
         count = fwrite(location, sizeof(nlp_context), 1, fp);
         if (count != 1)
         {
-            DBG("write count:%d, errno:%s\n", count, strerror(errno));
+            DBG("write count:%zu, errno:%s\n", count, strerror(errno));
         }
         fclose(fp);
     }
@@ -749,7 +749,7 @@ void buff_put_binary(void* input, int len, char* buff, int* offset) {
     *offset += len;
 }
 
-void buff_put_struct(void* input, int size, char* buff, int* offset) {
+void buff_put_struct(const void* input, int size, char* buff, int* offset) {
     memcpy(&buff[*offset], input, size);
     *offset += size;
 }
@@ -769,7 +769,7 @@ int buff_get_string(char* str, char* buff, int* offset) {
     *offset += len;
     return len;
 }
-void buff_get_struct(char* output, int size, char* buff, int* offset) {
+void buff_get_struct(void* output, int size, char* buff, int* offset) {
     memcpy(output, &buff[*offset], size);
     *offset += size;
 }
@@ -795,14 +795,14 @@ static void mtk_gps_send_location_to_mnl(void) {
         memset(&nlp_location, 0, sizeof(nlp_context));
         count = fread(&nlp_location, sizeof(nlp_context), 1, fp);
         if (count != 1) {
-            DBG("read count:%d, errno:%s\n", count, strerror(errno));
+            DBG("read count:%zu, errno:%s\n", count, strerror(errno));
         }
         nlp_location.started = started;
         buff_put_int(MNL_CMD_GPS_INJECT_LOCATION, buff, &offset);
         buff_put_struct(&nlp_location, sizeof(nlp_context), buff, &offset);
         if (g_agps_ctx.send_fd >= 0) {
             int res = mtk_daemon_send(g_agps_ctx.send_fd, MTK_HAL2MNLD, buff, sizeof(buff));
-            DBG("send location to mnl successfully\n");
+            if (res < 0) ERR("Failed to send location to MNL: %d", res);
         } else {
             ERR("g_agps_ctx.send_fd is not initialized\n");
         }
@@ -998,7 +998,7 @@ void agps_ril_set_set_id(AGpsSetIDType type, const char* setid) {
 void agps_ril_ni_message(uint8_t *msg, size_t len) {
     char buff[1024] = {0};
     int offset = 0;
-    DBG("agps_ril_ni_message  len=%d\n", len);
+    DBG("agps_ril_ni_message  len=%zu\n", len);
 
     buff_put_int(AGPS_FRAMEWORK_INFO_NI_MESSAGE, buff, &offset);
     buff_put_binary(msg, len, buff, &offset);
@@ -1218,7 +1218,6 @@ int mtk_daemon_cleanup() {
 /*****************************************************************************/
 int mtk_init()
 {
-    int err;
     char buf[] = {MNL_CMD_INIT};
     TRC();
     return mtk_daemon_send(mtk_gps.sock, MTK_HAL2MNLD, buf, sizeof(buf));
@@ -1323,7 +1322,6 @@ static int
 nmea_tokenizer_init(NmeaTokenizer*  t, const char*  p, const char*  end)
 {
     int    count = 0;
-    char*  q;
 
        //  the initial '$' is optional
     if (p < end && p[0] == '$')
@@ -1383,8 +1381,8 @@ nmea_tokenizer_get(NmeaTokenizer*  t, int  index)
 static int
 str2int(const char*  p, const char*  end)
 {
-    int   result = 0;
     int   len    = end - p;
+    int   result = 0;
     int   sign = 1;
 
     if (*p == '-')
@@ -1416,7 +1414,6 @@ Fail:
 static double
 str2float(const char*  p, const char*  end)
 {
-    int   result = 0;
     int   len    = end - p;
     char  temp[16];
 
@@ -1610,7 +1607,7 @@ nmea_reader_update_date(NmeaReader* const r, Token  date, Token  time)
     int    day, mon, year;
 
     if (tok.p + 6 != tok.end) {
-        ERR("date not properly formatted: '%.*s'", tok.end-tok.p, tok.p);
+        ERR("date not properly formatted: '%.*s'", (int)(tok.end - tok.p), tok.p);
         return -1;
     }
     day  = str2int(tok.p, tok.p+2);
@@ -1618,7 +1615,7 @@ nmea_reader_update_date(NmeaReader* const r, Token  date, Token  time)
     year = str2int(tok.p+4, tok.p+6) + 2000;
 
     if ((day|mon|year) < 0) {
-        ERR("date not properly formatted: '%.*s'", tok.end-tok.p, tok.p);
+        ERR("date not properly formatted: '%.*s'", (int)(tok.end - tok.p), tok.p);
         return -1;
     }
 
@@ -1652,7 +1649,7 @@ nmea_reader_update_latlong(NmeaReader* const r,
 
     tok = latitude;
     if (tok.p + 6 > tok.end) {
-        ERR("latitude is too short: '%.*s'", tok.end-tok.p, tok.p);
+        ERR("latitude is too short: '%.*s'", (int)(tok.end - tok.p), tok.p);
         return -1;
     }
     lat = convert_from_hhmm(tok);
@@ -1661,7 +1658,7 @@ nmea_reader_update_latlong(NmeaReader* const r,
 
     tok = longitude;
     if (tok.p + 6 > tok.end) {
-        ERR("longitude is too short: '%.*s'", tok.end-tok.p, tok.p);
+        ERR("longitude is too short: '%.*s'", (int)(tok.end - tok.p), tok.p);
         return -1;
     }
     lon = convert_from_hhmm(tok);
@@ -1734,9 +1731,8 @@ sms_airtest_no_signal_report(int Err_Code,
 static int
 nmea_reader_update_altitude(NmeaReader* const r,
                              Token        altitude,
-                             Token        units)
+                             Token        units __unused)
 {
-    double  alt;
     Token   tok = altitude;
 
     if (tok.p >= tok.end)
@@ -1752,7 +1748,6 @@ static int
 nmea_reader_update_bearing(NmeaReader* const r,
                             Token        bearing)
 {
-    double  alt;
     Token   tok = bearing;
 
     if (tok.p >= tok.end)
@@ -1767,7 +1762,6 @@ static int
 nmea_reader_update_speed(NmeaReader* const r,
                           Token        speed)
 {
-    double  alt;
     Token   tok = speed;
 
     if (tok.p >= tok.end)
@@ -1786,7 +1780,6 @@ static int
 nmea_reader_update_accuracy(NmeaReader* const r,
                              Token accuracy)
 {
-    double  alt;
     Token   tok = accuracy;
 
     if (tok.p >= tok.end)
@@ -2099,14 +2092,14 @@ nmea_reader_parse(NmeaReader* const r)
         DBG("Found %d tokens", tzer->count);
         for (n = 0; n < tzer->count; n++) {
             Token  tok = nmea_tokenizer_get(tzer, n);
-            DBG("%2d: '%.*s'", n, tok.end-tok.p, tok.p);
+            DBG("%2d: '%.*s'", n, (int)(tok.end - tok.p), tok.p);
         }
     }
 #endif
 
     tok = nmea_tokenizer_get(tzer, 0);
     if (tok.p + 5 > tok.end) {
-        ERR("sentence id '%.*s' too short, ignored.", tok.end-tok.p, tok.p);
+        ERR("sentence id '%.*s' too short, ignored.", (int)(tok.end - tok.p), tok.p);
         return;
     }
 
@@ -2339,7 +2332,7 @@ nmea_reader_parse(NmeaReader* const r)
     }
     else {
         tok.p -= 2;
-        VER("unknown sentence '%.*s", tok.end-tok.p, tok.p);
+        VER("unknown sentence '%.*s", (int)(tok.end - tok.p), tok.p);
     }
     if (!LOC_FIXED(r)) {
         VER("Location is not fixed, ignored callback\n");
@@ -2554,7 +2547,6 @@ int get_val(char *pStr, char** ppKey, char** ppVal)
     int len = (int)strlen(pStr);
     char *end = pStr + len;
     char *key = NULL, *val = NULL;
-    int stage = 0;
 
     DBG("pStr = %s, len=%d!!\n", pStr, len);
 
@@ -3334,13 +3326,13 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
             break;
         }
         case MNL_AGPS_CMD_DATA_CONN_REQ: {
-            AGpsStatus_v2 agps_status;
+            AGpsStatus agps_status = {0};
             agps_status.type = AGPS_TYPE_SUPL;
             agps_status.status = GPS_REQUEST_AGPS_DATA_CONN;
             agps_status.ipaddr = buff_get_int(buff, &offset);
             // no need currently
-            int is_emergency = buff_get_int(buff, &offset);
-            agps_status.size = sizeof(AGpsStatus_v2);
+            (void)buff_get_int(buff, &offset);
+            agps_status.size = sizeof(agps_status);
             g_agps_ctx.agps_callbacks->status_cb(&agps_status);
             break;
         }
@@ -3352,16 +3344,16 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
             agps_status.status = GPS_REQUEST_AGPS_DATA_CONN;
             buff_get_struct(&agps_status.addr, sizeof(struct sockaddr_storage), buff, &offset);
             // no need currently
-            int is_emergency = buff_get_int(buff, &offset);
+            (void)buff_get_int(buff, &offset);
             g_agps_ctx.agps_callbacks->status_cb(&agps_status);
             break;
         }
         case MNL_AGPS_CMD_DATA_CONN_RELEASE: {
-            AGpsStatus_v1 agps_status;
+            AGpsStatus agps_status = {0};
             agps_status.type = AGPS_TYPE_SUPL;
             agps_status.status = GPS_RELEASE_AGPS_DATA_CONN;
             // agps_status.ipaddr = buff_get_int(buff, &offset);
-            agps_status.size = sizeof(AGpsStatus_v1);
+            agps_status.size = sizeof(agps_status);
             DBG("AGPS data connection release with AGpsStatus_v1");
             g_agps_ctx.agps_callbacks->status_cb(&agps_status);
             break;
@@ -3582,7 +3574,7 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
                 }
         #endif
 
-                DBG("if measurement_count = %d > 0 , Send measurement_callback data to FWK", gpsdata.measurement_count);
+                DBG("if measurement_count = %zu > 0 , Send measurement_callback data to FWK", gpsdata.measurement_count);
                 if (gpsdata.measurement_count > 0) {
                     measurement_callbacks.measurement_callback(&gpsdata);
                     DBG("Send measurement_callback data to FWK success\n");
@@ -3593,7 +3585,6 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
         case HAL_CMD_NAVIGATION: {
             DBG("HAL_CMD_NAVIGATION message recieved1\n");
             if (gpsnavigation_init_flag == 1) {
-                int i;
                 MTK_GPS_NAVIGATION_EVENT *gps_navigation_event =
                 (MTK_GPS_NAVIGATION_EVENT*)malloc(sizeof(MTK_GPS_NAVIGATION_EVENT));
                 if (gps_navigation_event == NULL) {
@@ -3610,7 +3601,11 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
                 gpsnavigation.message_id = gps_navigation_event->messageID;
                 gpsnavigation.submessage_id = gps_navigation_event->submessageID;
                 gpsnavigation.data_length = (size_t)gps_navigation_event->length;
-                gpsnavigation.data = (char*)malloc(sizeof(char)*gps_navigation_event->length);
+                gpsnavigation.data = malloc(gpsnavigation.data_length);
+                if (!gpsnavigation.data) {
+                    free(gps_navigation_event);
+                    break;
+                }
                 memcpy(gpsnavigation.data, gps_navigation_event->data, gps_navigation_event->length);
 
     #if 0
@@ -3662,16 +3657,6 @@ epoll_register(int  epoll_fd, int  fd)
 }
 
 
-static int
-epoll_deregister(int  epoll_fd, int  fd)
-{
-    int  ret;
-    do {
-        ret = epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-    } while (ret < 0 && errno == EINTR);
-    return ret;
-}
-
 /*for reducing the function call to get data from kernel*/
 static char buff[2048];
 /* this is the main thread, it waits for commands from gps_state_start/stop and,
@@ -3697,7 +3682,9 @@ gps_state_thread(void*  arg)
     int         atc_fd = state->sockfd;
 
     int epoll_fd = state->epoll_hd;
+#ifdef GPS_AT_COMMAND
     int         test_started = 0;
+#endif
 
     nmea_reader_init(reader);
 
@@ -3711,7 +3698,7 @@ gps_state_thread(void*  arg)
     }
 
 #if NEED_IPC_WITH_CODEC
-    int sock_codec, size_codec;
+    int size_codec;
     struct sockaddr_un un;
     socklen_t client_addr_len;
     memset(&un, 0, sizeof(un));
@@ -3863,7 +3850,8 @@ gps_state_thread(void*  arg)
                     VER("gps fd event");
                     if (report_time_interval > ++count) {
                         DBG("[trace]count is %f\n", count);
-                        int ret = read(fd, buff, sizeof(buff));
+                        if (read(fd, buff, sizeof(buff)) < 0 && errno != EINTR)
+                            ERR("GPS read failed: %s", strerror(errno));
                         continue;
                     }
                     count = 0;
@@ -4072,7 +4060,7 @@ Fail:
 /*****************************************************************/
 #if EPO_SUPPORT
 static int
-read_prop(char* name)
+read_prop(const char* name)
 {
     char result[GPS_CONF_FILE_SIZE] = {0};
 
@@ -4115,7 +4103,7 @@ copy_GpsCallbacks_mtk(GpsCallbacks_mtk* dst, GpsCallbacks_mtk* src)
         DBG("Use GpsCallbacks\n");
 	return 0;
     }
-    ERR("Bad callback, size: %d, expected: %d or %d", src->base.size, sizeof(GpsCallbacks_mtk), sizeof(GpsCallbacks));
+    ERR("Bad callback, size: %zu, expected: %zu or %zu", src->base.size, sizeof(GpsCallbacks_mtk), sizeof(GpsCallbacks));
     return -1;    //  error
 }
 
@@ -4252,8 +4240,8 @@ mtk_epo_is_expired(int wifi_tragger) {
         expired_set = etime;
     }
 
-    DBG("current time: %ld, current time:%s", time_utc, ctime(&time_utc));
-    DBG("EPO start time: %lld, EPO start time: %s", uTime[0], ctime(&uTime[0]));
+    DBG("Current UTC timestamp: %lu", time_utc);
+    DBG("EPO start timestamp: %lld", uTime[0]);
       //  DBG("EPO expired_set: %lld", expired_set);
     if (time_utc >= (expired_set + uTime[0])) {
         DBG("EPO file is expired");
@@ -4291,7 +4279,7 @@ mtk_gps_start()
 #if EPO_SUPPORT
     gps_download_epo_enable();
     DBG("gps_epo_enable=%d, s->epo_data_updated=%d\n", gps_epo_enable, s->epo_data_updated);
-    DBG("nw_type=%d, nw_connected=%d\n", nw_type, nw_connected, epo_download_failed);
+    DBG("nw_type=%d, nw_connected=%d epo_download_failed=%d\n", nw_type, nw_connected, epo_download_failed);
     if (gps_epo_enable) {  //  && (s->epo_data_updated == 0))
         if (access(EPO_FILE_HAL, 0) == -1) {
             DBG("no EPOHAL file, the EPO.DAT is not exsited, or is the latest one\n");
@@ -4506,14 +4494,14 @@ static int
 mtk_gps_inject_time(GpsUtcTime time, int64_t timeReference, int uncertainty)
 {
     ntp_context inject_ntp;
-    long long time_s = 0;
+    time_t time_s = 0;
     char buff[1024] = {0};
     int offset = 0;
 
     TRC();
     time_s = time/1000;
     DBG("inject time= %lld, ctime = %s, timeReference = %lld, uncertainty =%d\n",
-       time, ctime(&time_s), timeReference, uncertainty);
+       (long long)time, ctime(&time_s), (long long)timeReference, uncertainty);
     memcpy(&(inject_ntp.time), &time, sizeof(GpsUtcTime));
     inject_ntp.timeReference = timeReference;
     inject_ntp.uncertainty = uncertainty;
@@ -4521,7 +4509,7 @@ mtk_gps_inject_time(GpsUtcTime time, int64_t timeReference, int uncertainty)
     buff_put_int(MNL_CMD_GPS_INJECT_TIME, buff, &offset);
     buff_put_struct(&inject_ntp, sizeof(ntp_context), buff, &offset);
     if (g_agps_ctx.send_fd >= 0) {
-        int res = mtk_daemon_send(g_agps_ctx.send_fd, MTK_HAL2MNLD, buff, sizeof(buff));
+        return mtk_daemon_send(g_agps_ctx.send_fd, MTK_HAL2MNLD, buff, sizeof(buff)) < 0 ? -1 : 0;
     } else {
         ERR("g_agps_ctx.send_fd is not initialized\n");
     }
@@ -4539,7 +4527,7 @@ mtk_gps_inject_location(double latitude, double longitude, float accuracy)
         ERR("clock_gettime failed reason=[%s]\n", strerror(errno));
         return -1;
     }
-    DBG("ts.tv_sec= %lld, ts.tv_nsec = %lld\n", nlp_location.ts.tv_sec, nlp_location.ts.tv_nsec);
+    DBG("ts.tv_sec= %lld, ts.tv_nsec = %lld\n", (long long)nlp_location.ts.tv_sec, (long long)nlp_location.ts.tv_nsec);
     DBG("inject location lati= %f, longi = %f, accuracy =%f\n", latitude, longitude, accuracy);
 
     nlp_location.latitude = latitude;
@@ -4551,7 +4539,7 @@ mtk_gps_inject_location(double latitude, double longitude, float accuracy)
     buff_put_int(MNL_CMD_GPS_INJECT_LOCATION, buff, &offset);
     buff_put_struct(&nlp_location, sizeof(nlp_context), buff, &offset);
     if (g_agps_ctx.send_fd >= 0) {
-        int res = mtk_daemon_send(g_agps_ctx.send_fd, MTK_HAL2MNLD, buff, sizeof(buff));
+        return mtk_daemon_send(g_agps_ctx.send_fd, MTK_HAL2MNLD, buff, sizeof(buff)) < 0 ? -1 : 0;
     }
     else {
         ERR("g_agps_ctx.send_fd is not initialized\n");
@@ -4592,8 +4580,8 @@ mtk_gps_delete_aiding_data(GpsAidingData flags)
     }
 }
 
-static int mtk_gps_set_position_mode(GpsPositionMode mode, GpsPositionRecurrence recurrence,
-            uint32_t min_interval, uint32_t preferred_accuracy, uint32_t preferred_time)
+static int mtk_gps_set_position_mode(GpsPositionMode mode __unused, GpsPositionRecurrence recurrence __unused,
+            uint32_t min_interval, uint32_t preferred_accuracy __unused, uint32_t preferred_time __unused)
 {
        //  FIXME - support fix_frequency
        //  only standalone supported for now.
@@ -4608,11 +4596,9 @@ static int mtk_gps_set_position_mode(GpsPositionMode mode, GpsPositionRecurrence
 }
 
 #if EPO_SUPPORT
-void retry_alarm_handler(sigval_t v)
+void retry_alarm_handler(sigval_t v __unused)
 {
-    int timeout = (int)v.sival_int;
 
-    // DBG("timeout =%d\n", timeout);
     epo_download_retry = 1;
     DBG("epo_download_retry is =%d\n", epo_download_retry);
 }
@@ -4622,8 +4608,8 @@ static int set_retry_alarm_handler(int timeout)
     int err = 0;
 
     if (retry_timer.fd != (timer_t)C_INVALID_TIMER) {
-        if (err = timer_delete(retry_timer.fd)) {
-            DBG("timer_delete(%d) = %d (%s)\n", retry_timer.fd, errno, strerror(errno));
+        if (timer_delete(retry_timer.fd) != 0) {
+            DBG("timer_delete(%p) = %d (%s)\n", retry_timer.fd, errno, strerror(errno));
             return -1;
         }
         retry_timer.fd = (timer_t)C_INVALID_TIMER;
@@ -4647,7 +4633,7 @@ static int set_retry_alarm_handler(int timeout)
         DBG("timer_settime = %d(%s)\n", errno, strerror(errno));
         return -1;
     }
-    DBG("(%d, %d)\n", retry_timer.fd, retry_timer.expire);
+    DBG("Retry timer %p armed for %d seconds", retry_timer.fd, timeout);
     return 0;
 }
 int mtk_gps_epo_file_update();
@@ -4778,7 +4764,7 @@ int mtk_gps_epo_interface_init(GpsXtraCallbacks* callbacks) {
 }
 
 
-int mtk_gps_inject_epo_data(char* data, int length) {
+int mtk_gps_inject_epo_data(char* data __unused, int length __unused) {
 #if 0
     GpsState* s = _gps_state;
     if (length <= 0) {
@@ -4808,7 +4794,6 @@ static const GpsXtraInterface mtkGpsXtraInterface = {
 int mtk_gps_measurement_init(GpsMeasurementCallbacks* callbacks) {
     DBG("mtk_gps_measurement_init\n");
     int err = -1;
-    GpsState*  s = _gps_state;
     if ((err = mtk_measurement_init())) {
         ERR("mtk_measurement_init err = %d", err);
         return -1;
@@ -4822,7 +4807,6 @@ void mtk_gps_measurement_close() {
     DBG("mtk_gps_measurement_close\n");
 
     int err = -1;
-    GpsState*  s = _gps_state;
 
     if ((err = mtk_measurement_close())) {
         ERR("mtk_measurement_close err = %d", err);
@@ -4842,7 +4826,6 @@ static const GpsMeasurementInterface mtkGpsMeasurementInterface = {
 int mtk_gps_navigation_init(GpsNavigationMessageCallbacks* callbacks) {
     DBG("mtk_gps_navigation_init\n");
     int err = -1;
-    GpsState*  s = _gps_state;
     if ((err = mtk_navigation_init())) {
         ERR("mtk_navigation_init err = %d", err);
         return -1;
@@ -4857,7 +4840,6 @@ void mtk_gps_navigation_close() {
     DBG("mtk_gps_navigation_close\n");
 
     int err = -1;
-    GpsState*  s = _gps_state;
     if ((err = mtk_navigation_close())) {
         ERR("mtk_navigation_close err = %d", err);
     }
@@ -5128,7 +5110,7 @@ mtk_gps_epo_file_time_hal(long long uTime[]) {
     TRC();
     struct stat filestat;
     int fd = 0;
-    int addLock, res_epo, res_epo_hal;
+    int res_epo, res_epo_hal;
     unsigned int u4GpsSecs_start;    // GPS seconds
     unsigned int u4GpsSecs_expire;
     char *epo_file = EPO_FILE;
@@ -5255,7 +5237,6 @@ CURLcode curl_easy_download_epo(void)
     char gps_epo_md_key[70] = {0};
     char gps_epo_data_file_name[60] = {0};
     char* url = NULL;
-    char* key = NULL;
     char* md_url = NULL;
     char count_str[5]={0};
     TRC();
@@ -5560,8 +5541,7 @@ int mtk_gps_epo_server_data_is_changed()
     }
 
     // DBG("gps_epo_data_file_start =%s, end =%s\n", gps_epo_data_file_name_start, gps_epo_data_file_name_end);
-    DBG("The end time of EPO file is %s, The start time of EPO file is %s\n",
-        ctime(&uTime_end), ctime(&uTime_start));
+    DBG("EPO end timestamp: %lld, start timestamp: %lld\n", uTime_end, uTime_start);
     if ((uTime_start - uTime_end) >= (24*60*60)) {
         int i;
         DBG("The epo data is updated on the server!!!\n");
@@ -5583,7 +5563,6 @@ int mtk_gps_epo_server_data_is_changed()
 int mtk_gps_epo_file_update() {
     GpsState*  s = _gps_state;
     int ret;
-    int res;
     int is_changed = 0;
     int count_temp = 10;
     int count_mini = 0;
@@ -5631,7 +5610,6 @@ int mtk_gps_epo_file_update() {
         }
         if (started) {
             // send cmd to MNLD
-            char cmd = HAL_CMD_STOP_UNKNOWN;
 
             DBG("GPS driver is running, update epo file via GPS driver\n");
             char buff[1024] = {0};
@@ -5669,7 +5647,7 @@ static const GpsInterface  mtkGpsInterface = {
 #endif
 };
 
-const GpsInterface* gps__get_gps_interface(struct gps_device_t* dev)
+const GpsInterface* gps__get_gps_interface(struct gps_device_t* dev __unused)
 {
     DBG("gps__get_gps_interface HAL\n");
     /*send message(start, stop, restart, agps info) to MNLD*/
@@ -5680,7 +5658,7 @@ const GpsInterface* gps__get_gps_interface(struct gps_device_t* dev)
     return &mtkGpsInterface;
 }
 
-static int open_gps(const struct hw_module_t* module, char const* name,
+static int open_gps(const struct hw_module_t* module, char const* name __unused,
         struct hw_device_t** device) {
     DBG("open_gps HAL 1\n");
     struct gps_device_t *dev = malloc(sizeof(struct gps_device_t));
