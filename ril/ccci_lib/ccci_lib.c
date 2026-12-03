@@ -167,7 +167,7 @@ int query_prj_cfg_setting(char name[], char val[], int size)
 //-- For MTK_TELEPHONY_BOOTUP_MODE_SLOT1
 #ifdef MTK_TELEPHONY_BOOTUP_MODE_SLOT1
 	if(strcmp(name, "BOOTUP_MODE_SLOT1")==0) {
-		snprintf(val, size, "%s", MTK_TELEPHONY_BOOTUP_MODE_SLOT1);
+		snprintf(val, size, "%d", MTK_TELEPHONY_BOOTUP_MODE_SLOT1);
 		return 0;
 	}
 #endif
@@ -175,7 +175,7 @@ int query_prj_cfg_setting(char name[], char val[], int size)
 //-- For MTK_TELEPHONY_BOOTUP_MODE_SLOT2
 #ifdef MTK_TELEPHONY_BOOTUP_MODE_SLOT2
 	if(strcmp(name, "BOOTUP_MODE_SLOT2")==0) {
-		snprintf(val, size, "%s", MTK_TELEPHONY_BOOTUP_MODE_SLOT2);
+		snprintf(val, size, "%d", MTK_TELEPHONY_BOOTUP_MODE_SLOT2);
 		return 0;
 	}
 #endif
