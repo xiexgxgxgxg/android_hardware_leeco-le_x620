@@ -164,8 +164,9 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf,
             }
         }
     } else if (os_strcasecmp(cmd, "start") == 0) {
-        if (ret = linux_set_iface_flags(drv->global->ioctl_sock,
-            drv->first_bss->ifname, 1)) {
+        ret = linux_set_iface_flags(drv->global->ioctl_sock,
+                                    drv->first_bss->ifname, 1);
+        if (ret != 0) {
             wpa_printf(MSG_INFO, "nl80211: Could not set interface UP, ret=%d \n", ret);
         } else {
             wpa_msg(drv->ctx, MSG_INFO, "CTRL-EVENT-DRIVER-STATE STARTED");
@@ -179,30 +180,25 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf,
             wpa_printf(MSG_INFO, "nl80211: not associated, no need to deauthenticate \n");
         }
 
-        if (ret = linux_set_iface_flags(drv->global->ioctl_sock,
-            drv->first_bss->ifname, 0)) {
+        ret = linux_set_iface_flags(drv->global->ioctl_sock,
+                                    drv->first_bss->ifname, 0);
+        if (ret != 0) {
             wpa_printf(MSG_INFO, "nl80211: Could not set interface Down, ret=%d \n", ret);
         } else {
             wpa_msg(drv->ctx, MSG_INFO, "CTRL-EVENT-DRIVER-STATE STOPPED");
         }
     } else if (os_strncasecmp(cmd, "getpower", 8) == 0) {
-        u32 mode;
-        // ret = wpa_driver_wext_driver_get_power(drv, &mode);
-        if (ret == 0) {
-            ret = snprintf(buf, buf_len, "powermode = %u\n", mode);
-            wpa_printf(MSG_DEBUG, "%s", buf);
-            if (ret < (int)buf_len)
-                return ret;
-        }
+        struct iwreq request = {0};
+        os_strlcpy(request.ifr_name, drv->first_bss->ifname, IFNAMSIZ);
+        ret = ioctl(drv->global->ioctl_sock, SIOCGIWPOWER, &request);
+        if (ret == 0)
+            ret = snprintf(buf, buf_len, "powermode = %d\n", request.u.power.disabled ? 1 : 0);
     } else if (os_strncasecmp(cmd, "get-rts-threshold", 17) == 0) {
-        u32 thd;
-        // ret = wpa_driver_wext_driver_get_rts(drv, &thd);
-        if (ret == 0) {
-            ret = snprintf(buf, buf_len, "rts-threshold = %u\n", thd);
-            wpa_printf(MSG_DEBUG, "%s", buf);
-            if (ret < (int)buf_len)
-                return ret;
-        }
+        struct iwreq request = {0};
+        os_strlcpy(request.ifr_name, drv->first_bss->ifname, IFNAMSIZ);
+        ret = ioctl(drv->global->ioctl_sock, SIOCGIWRTS, &request);
+        if (ret == 0)
+            ret = snprintf(buf, buf_len, "rts-threshold = %d\n", request.u.rts.value);
     } else if (os_strncasecmp(cmd, "set-rts-threshold", 17) == 0) {
         u32 thd = 0;
         char *cp = cmd + 17;
