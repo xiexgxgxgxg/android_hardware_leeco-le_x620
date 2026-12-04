@@ -12,7 +12,7 @@ static void init(void) __attribute__ ((constructor));
 
 void init(void){}
 
-int __xlog_buf_printf(int bufid, const struct xlog_record *rec, ...)
+int __xlog_buf_printf(int /* bufid */, const struct xlog_record *rec, ...)
 {
   va_list args;
   va_start(args, rec);
@@ -24,6 +24,6 @@ int __xlog_buf_printf(int bufid, const struct xlog_record *rec, ...)
 
 void dl_unregister_notify_function(void){}
 
-void dl_register_notify_function(int (*load_notify_function) (const char *name, uintptr_t address, uintptr_t size), int(*unload_notify_function) (const char *name, uintptr_t address)){}
+void dl_register_notify_function(int (*) (const char *name, uintptr_t address, uintptr_t size), int(*) (const char *name, uintptr_t address)){}
 
 }

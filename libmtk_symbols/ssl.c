@@ -1,6 +1,8 @@
 #include <openssl/ssl.h>
 
 long SSL_ctrl(SSL *s, int cmd, long larg, void *parg) {
+    (void)larg;
+    (void)parg;
     switch (cmd) {
         case 8: { /* SSL_CTRL_GET_SESSION_REUSED */
             return SSL_session_reused(s);
@@ -11,6 +13,7 @@ long SSL_ctrl(SSL *s, int cmd, long larg, void *parg) {
 }
 
 long SSL_CTX_ctrl(SSL_CTX *ctx, int cmd, long larg, void *parg) {
+    (void)parg;
     switch (cmd) {
         case 32: { /* SSL_CTRL_OPTIONS */
             return SSL_CTX_set_options(ctx, larg);
