@@ -12,6 +12,7 @@ LOCAL_C_INCLUDES := \
 LOCAL_HEADER_LIBRARIES := libarect_headers libnativebase_headers libnativewindow_headers
 
 LOCAL_SHARED_LIBRARIES := \
+	liblog \
 	libhardware \
 	libcutils \
 	libutils
