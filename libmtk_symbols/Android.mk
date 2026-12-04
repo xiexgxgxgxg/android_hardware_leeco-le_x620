@@ -36,3 +36,11 @@ LOCAL_CPPFLAGS += -Wno-four-char-constants
 LOCAL_CPPFLAGS += -Wno-padded
 
 include $(BUILD_SHARED_LIBRARY)
+
+# Keep the legacy logging bridge available to graphics blobs without libgui.
+include $(CLEAR_VARS)
+LOCAL_MODULE := libmtk_xlog
+LOCAL_SRC_FILES := mtk_xlog.cpp
+LOCAL_SHARED_LIBRARIES := liblog
+LOCAL_MULTILIB := both
+include $(BUILD_SHARED_LIBRARY)
