@@ -54,6 +54,7 @@ LOCAL_C_INCLUDES:= \
 	external/zlib
 
 LOCAL_SHARED_LIBRARIES := \
+    liblog \
 	libpng \
 	libutils \
 	libui \

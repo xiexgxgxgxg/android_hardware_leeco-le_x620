@@ -57,6 +57,7 @@ LOCAL_C_INCLUDES:= \
     $(TOP)/hardware/leeco/graphics/gralloc_extra/include
 
 LOCAL_SHARED_LIBRARIES := \
+    liblog \
     libutils \
     libcutils \
     libbinder \
