@@ -253,7 +253,7 @@ status_t GuiExtService::regDump(const sp<IDumpTunnel>& tunnel, const String8& ke
 
     if (mDumpTunnels.size() > 200)
     {
-        const int32_t before = mDumpTunnels.size();
+        const size_t before = mDumpTunnels.size();
 
         // loop and remove zombie objects
         for (int32_t i = (before - 1); i >= 0; i--)
@@ -265,7 +265,7 @@ status_t GuiExtService::regDump(const sp<IDumpTunnel>& tunnel, const String8& ke
             }
         }
 
-        GUIEXT_LOGI("mDumpTunnels checked (before=%d, after:%d", before, mDumpTunnels.size());
+        GUIEXT_LOGI("mDumpTunnels checked (before=%zu, after=%zu)", before, mDumpTunnels.size());
     }
 
     mDumpTunnels.add(key, tunnel);

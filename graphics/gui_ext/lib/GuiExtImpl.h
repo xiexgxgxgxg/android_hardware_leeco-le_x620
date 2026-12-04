@@ -87,7 +87,7 @@ public:
     status_t release(uint32_t usage, uint32_t type, int buf);
     status_t disconnect(uint32_t usage, uint32_t type);
 
-    virtual void onFrameAvailable(const BufferItem& item) {};
+    virtual void onFrameAvailable(const BufferItem&) override {};
     virtual void onBuffersReleased() {};
     virtual void onSidebandStreamChanged() {};
 
@@ -115,7 +115,6 @@ private:
 
     uint32_t mId;
     uint32_t mIsHwcNeeded;
-    uint32_t mGpuUsedBufNum;
     int32_t  mProducerPid;
     bool mIsDisconnected[GUI_EXT_USAGE_MAX];
 

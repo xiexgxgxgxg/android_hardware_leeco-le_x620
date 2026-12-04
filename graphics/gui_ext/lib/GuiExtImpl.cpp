@@ -10,7 +10,7 @@
 #include <cutils/properties.h>
 #include <math.h>
 
-#include <ui/DisplayInfo.h>
+#include <ui/DisplayConfig.h>
 #include <ui/GraphicBuffer.h>
 #include <gui/Surface.h>
 #include <gui/IProducerListener.h>
@@ -176,13 +176,15 @@ status_t GuiExtPool::alloc(const sp<IBinder>& token, uint32_t gralloc_usage, uin
     }
 
     if (size == 0) {
-        DisplayInfo dinfo;
-        sp<IBinder> display = SurfaceComposerClient::getBuiltInDisplay(
-                ISurfaceComposer::eDisplayIdMain);
-        SurfaceComposerClient::getDisplayInfo(display, &dinfo);
-
-        mDefaultDisplayWidth = dinfo.w;
-        mDefaultDisplayHeight = dinfo.h;
+        DisplayConfig config;
+        const sp<IBinder> display = SurfaceComposerClient::getInternalDisplayToken();
+        const status_t status = SurfaceComposerClient::getActiveDisplayConfig(display, &config);
+        if (status != NO_ERROR) {
+            *poolId = 0;
+            return status;
+        }
+        mDefaultDisplayWidth = config.resolution.getWidth();
+        mDefaultDisplayHeight = config.resolution.getHeight();
 
         sp<DispInfo> disp = new DispInfo;
         disp->type = 0;
@@ -464,7 +466,6 @@ GuiExtPoolItem::GuiExtPoolItem(const sp<IBinder>& token,
 #endif
                 , mId(poolId)
                 , mIsHwcNeeded(isHwcNeeded)
-                , mGpuUsedBufNum(MAX_GLES_DEQUEUED_NUM)
                 , mProducerPid(-1)
                 , mProducerToken(token)
                 , mProducerDeathObserver(observer)
@@ -596,7 +597,7 @@ status_t GuiExtPoolItem::prepareBuffer(sp<IGraphicBufferProducer> producer, uint
         int buf = -1;
         sp<Fence> fence;
 
-        producer->dequeueBuffer(&buf, &fence, /*false,*/ 0, 0, fmt, usg);
+        producer->dequeueBuffer(&buf, &fence, 0, 0, fmt, usg, nullptr, nullptr);
 
         uint32_t combine_id = POOL_COMBINED_ID(usage, type, i);
         sp<ConsumerSlot> consumerSlot = mConsumerList.valueFor(combine_id);
@@ -667,7 +668,7 @@ status_t GuiExtPoolItem::acquire(const sp<IBinder>& token, uint32_t usage, uint3
     }
     sp<Fence> fence;
     uint32_t fmt = gAcquiredFormat[usage];
-    status_t ret = producer->dequeueBuffer(buf, &fence, /*false,*/ 0, 0, fmt, LOCK_FOR_USAGE);
+    status_t ret = producer->dequeueBuffer(buf, &fence, 0, 0, fmt, LOCK_FOR_USAGE, nullptr, nullptr);
     if (ret == WOULD_BLOCK || *buf < 0) {
         GUIEXT_LOGW("    acquire a pool=%d has no free slot", mId);
         return WOULD_BLOCK;
@@ -828,7 +829,6 @@ status_t GuiExtPoolItem::disconnect(uint32_t usage, uint32_t /*type*/)
 
 void GuiExtPoolItem::dump(String8& result) const
 {
-    int w, h;
     result.appendFormat("    "
                         "this=%p mId=%d, mIsHwcNeeded=%d, mProducerPid=%d, mProducerToken=%p\n",
                         this, mId, mIsHwcNeeded, mProducerPid, mProducerToken.get());

@@ -5,7 +5,6 @@
 #include <binder/Parcel.h>
 #include <binder/BinderService.h>
 
-#include <gui/IGraphicBufferAlloc.h>
 
 namespace android
 {
@@ -13,6 +12,7 @@ namespace android
 //  Holder service for pass objects between processes.
 //
 
+class GraphicBuffer;
 class IDumpTunnel;
 class String8;
 
