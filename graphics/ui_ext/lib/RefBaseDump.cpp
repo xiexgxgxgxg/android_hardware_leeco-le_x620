@@ -15,7 +15,6 @@
 #endif
 
 #include <cutils/log.h>
-#include <cutils/process_name.h>
 #include <cutils/properties.h>
 #include <RefBaseDump.h>
 
@@ -32,7 +31,7 @@ RefBaseDump::RefBaseDump(RefBaseMonitor* pMonitor)
 RefBaseDump::~RefBaseDump() {
 }
 
-status_t RefBaseDump::kickDump(String8& result, const char* prefix) {
+status_t RefBaseDump::kickDump(String8& result, const char* /* prefix */) {
     return mMonitor->dump(result);
 }
 
@@ -94,14 +93,12 @@ status_t RefBaseMonitor::dump(String8& result) {
 }
 
 status_t RefBaseMonitor::getProcessName() {
-    int pid = getpid();
-    FILE *fp = fopen(String8::format("/proc/%d/cmdline", pid), "r");
+    FILE *fp = fopen("/proc/self/cmdline", "r");
     if (NULL != fp) {
         const size_t size = 64;
         char proc_name[size];
-        fgets(proc_name, size, fp);
+        mProcessName = fgets(proc_name, size, fp) ? proc_name : "unknownProcess";
         fclose(fp);
-        mProcessName = proc_name;
     } else {
         mProcessName = "unknownProcess";
     }

@@ -11,7 +11,8 @@
 #include <ui/GraphicBufferMapper.h>
 
 #include <png.h>
-#include <transform_scanline.h>
+#include <cmath>
+#include <inttypes.h>
 
 #include <GraphicBufferUtil.h>
 #include <graphics_mtk_defs.h>
@@ -44,14 +45,14 @@ status_t BufferInfo::getInfo(const buffer_handle_t& handle)
 
 status_t BufferInfo::getInfo(const sp<GraphicBuffer>& gb)
 {
-    if (NO_ERROR != getInfo(gb->handle))
+    if (NO_ERROR != getInfo(gb->getNativeBuffer()->handle))
     {
         ALOGD("Can't gralloc_extra handle, fallback to get info from gb!");
-        mHandle = gb->handle;
-        mWidth = gb->width;
-        mHeight = gb->height;
-        mStride = gb->stride;
-        mFormat = gb->format;
+        mHandle = gb->getNativeBuffer()->handle;
+        mWidth = gb->getWidth();
+        mHeight = gb->getHeight();
+        mStride = gb->getStride();
+        mFormat = gb->getPixelFormat();
         mErr = NO_ERROR;
     }
     return mErr;
@@ -89,9 +90,12 @@ static void write565Data(uint32_t width,
         {
             // get 16bits pixel value and split it into 32bits storage
             const uint16_t c = *(reinterpret_cast<uint16_t*>(in));
-            wptr[0] = SkPacked16ToR32(c);
-            wptr[1] = SkPacked16ToG32(c);
-            wptr[2] = SkPacked16ToB32(c);
+            const uint8_t red = (c >> 11) & 0x1f;
+            const uint8_t green = (c >> 5) & 0x3f;
+            const uint8_t blue = c & 0x1f;
+            wptr[0] = (red << 3) | (red >> 2);
+            wptr[1] = (green << 2) | (green >> 4);
+            wptr[2] = (blue << 3) | (blue >> 2);
             wptr[3] = 255;
 
             wptr += outBPP;
@@ -466,15 +470,15 @@ status_t GraphicBufferUtil::drawLine(const BufferInfo &info, uint8_t val, int pt
     if (ptn_h == 0)
         ptn_h = 1;
 
-    uint32_t log_w = log2(ptn_w);
+    uint32_t log_w = std::log2(ptn_w);
     if (log_w > 5)
         log_w = 5;
-    uint32_t line_w = pow(2, log_w);
+    uint32_t line_w = std::pow(2, log_w);
 
-    uint32_t log_h = log2(ptn_h);
+    uint32_t log_h = std::log2(ptn_h);
     if (log_h > 5)
         log_h = 5;
-    uint32_t line_h = pow(2, log_h);
+    uint32_t line_h = std::pow(2, log_h);
 
     uintptr_t ptr;
     int err = GraphicBufferMapper::getInstance().lock(handle,
@@ -579,9 +583,9 @@ int GraphicBufferUtil::getRealFormat(buffer_handle_t handle, PixelFormat* format
                 *format = HAL_PIXEL_FORMAT_NV12_BLK_FCM;
                 break;
             default:
-                ALOGE("    CANNOT get real format: (format=0x%x, fillFormat=0x%x)",
+                ALOGE("    CANNOT get real format: (format=0x%x, fillFormat=0x%" PRIx64 ")",
                       *format,
-                      sf_info.status & GRALLOC_EXTRA_MASK_CM);
+                      static_cast<uint64_t>(sf_info.status & GRALLOC_EXTRA_MASK_CM));
                 return GRALLOC_EXTRA_ERROR;
         }
     }

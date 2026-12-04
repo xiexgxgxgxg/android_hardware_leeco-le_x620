@@ -51,9 +51,7 @@ LOCAL_C_INCLUDES:= \
 	hardware/leeco/graphics/ui_ext/inc \
 	hardware/leeco/graphics/gralloc_extra/include \
 	external/libpng \
-	external/zlib \
-	external/skia/src/images \
-	external/skia/include/core
+	external/zlib
 
 LOCAL_SHARED_LIBRARIES := \
 	libpng \
