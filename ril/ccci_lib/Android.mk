@@ -1,3 +1,6 @@
+# X620 uses the stock vendor libccci_util.so which exports ccci_ccb_* symbols
+# required by ccci_mdinit.
+ifneq ($(TARGET_DEVICE),le_x620)
 LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
@@ -15,3 +18,4 @@ LOCAL_MODULE_TAGS := optional
 LOCAL_PRELINK_MODULE:=false
 
 include $(BUILD_SHARED_LIBRARY)
+endif

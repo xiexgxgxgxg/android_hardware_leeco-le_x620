@@ -1,4 +1,12 @@
 LOCAL_PATH := $(call my-dir)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := libmtk_ril_compat_static
+LOCAL_SRC_FILES := mtk_ril_compat.c
+LOCAL_SHARED_LIBRARIES := libcutils
+LOCAL_MULTILIB := both
+include $(BUILD_STATIC_LIBRARY)
+
 include $(CLEAR_VARS)
 
 LOCAL_SRC_FILES := \
@@ -8,9 +16,10 @@ LOCAL_SRC_FILES := \
     mtkaudio.cpp  \
     mtk_ui.cpp \
     mtk_omx.cpp \
+    mtk_logwrap.cpp \
     icu55.c \
-	crypto.c \
-    ssl.c 
+    crypto.c \
+    ssl.c
 
 # only for 32bit libraries
 LOCAL_SRC_FILES_32 := mtk_string.cpp
@@ -19,9 +28,11 @@ LOCAL_SRC_FILES_32 += mtk_wvm32.cpp
 LOCAL_SRC_FILES_64 := mtk_parcel.cpp
 LOCAL_SRC_FILES_64 += mtk_wvm64.cpp
 
+LOCAL_WHOLE_STATIC_LIBRARIES := libmtk_ril_compat_static
 
 LOCAL_SHARED_LIBRARIES := libbinder libutils liblog libgui libssl libui \
-                          libandroidicu libcrypto libstagefright_foundation
+                          libandroidicu libcrypto libstagefright_foundation \
+                          liblogwrap libcutils libnetutils libutilscallstack
 LOCAL_C_INCLUDES += frameworks/av/media/mtp/ system/core/include/ frameworks/rs/server/ frameworks/av/include/ hardware/libhardware/include/
 LOCAL_MODULE := libmtk_symbols
 LOCAL_MODULE_TAGS := optional
