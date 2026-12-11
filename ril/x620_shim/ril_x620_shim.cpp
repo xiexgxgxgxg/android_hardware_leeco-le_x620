@@ -118,6 +118,12 @@ using RilCompleteFn = void (*)(RIL_Token, RIL_Errno, void*, size_t);
 using RilUnsolFn = void (*)(int, const void*, size_t, RIL_SOCKET_ID);
 using RilTimedCbFn = void (*)(RIL_TimedCallback, void*, const struct timeval*);
 
+void* g_legacy_socket_ril = nullptr;
+RilCompleteFn g_legacy_complete = nullptr;
+RilCompleteFn g_legacy_ims_complete = nullptr;
+RilUnsolFn g_legacy_ims_unsol = nullptr;
+int (*g_legacy_channel)(RIL_Token) = nullptr;
+
 void* g_vendor_handle = nullptr;
 const AospRilEnv* g_aosp_env = nullptr;
 const RIL_RadioFunctions* g_vendor_funcs = nullptr;
@@ -205,6 +211,9 @@ int shim_query_my_channel_id(RIL_Token t) {
             return static_cast<int>(pending->second.socket_id) * kMtkChannelsPerSlot;
         }
     }
+    if (g_legacy_channel != nullptr && t != nullptr) {
+        return g_legacy_channel(t);
+    }
     return 0;
 }
 
@@ -244,7 +253,7 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
         datalen = sizeof(mtk_apn);
     }
     constexpr size_t kAospDataCallArgCount = 7;
-    std::array<const char*, kAospDataCallArgCount + 1> data_call_args;
+    std::array<const char*, 17> data_call_args;
     if (request == RIL_REQUEST_SETUP_DATA_CALL) {
         if (data == nullptr || datalen != kAospDataCallArgCount * sizeof(const char*)) {
             RIL_onRequestComplete(t, RIL_E_INVALID_ARGUMENTS, nullptr, 0);
@@ -253,9 +262,20 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
         const auto* args = static_cast<const char* const*>(data);
         std::copy_n(args, kAospDataCallArgCount, data_call_args.begin());
         // MediaTek uses zero in the eighth field to allocate a modem interface.
-        data_call_args.back() = "0";
+        data_call_args[7] = "0";
+        size_t vendor_args = kAospDataCallArgCount + 1;
+        if (g_legacy_socket_ril != nullptr && args[2] != nullptr && strcasecmp(args[2], "ims") == 0) {
+            // Reserve ccmni4 for the IMS APN and request P-CSCF addresses through PCO.
+            data_call_args[7] = "5";
+            std::fill(data_call_args.begin() + 8, data_call_args.end(), "0");
+            data_call_args[8] = "1";
+            data_call_args[9] = "5";
+            data_call_args[15] = "1";
+            data_call_args[16] = "1";
+            vendor_args = data_call_args.size();
+        }
         data = data_call_args.data();
-        datalen = data_call_args.size() * sizeof(const char*);
+        datalen = vendor_args * sizeof(const char*);
     }
     RIL_Token vendor_token = t;
     {
@@ -502,6 +522,11 @@ void RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t resp
         }
     }
 
+    if (request == -1 && g_legacy_complete != nullptr) {
+        g_legacy_complete(t, e, response, responselen);
+        return;
+    }
+
     if (request == RIL_REQUEST_GET_SIM_STATUS && response != nullptr &&
         responselen == sizeof(RIL_CardStatus_v6)) {
         RIL_CardStatus_v6 fixed = *reinterpret_cast<const RIL_CardStatus_v6*>(response);
@@ -609,6 +634,37 @@ const RIL_RadioFunctions* RIL_Init(const AospRilEnv* env, int argc, char** argv)
         return nullptr;
     }
     g_aosp_env = env;
+    void (*register_legacy_sockets)(const RIL_RadioFunctions*) = nullptr;
+    if (property_get_bool("ro.mtk_ims_support", false) &&
+        getenv("ANDROID_SOCKET_rild_ims") != nullptr) {
+        g_legacy_socket_ril = dlopen("/system/lib64/librilmtk.so", RTLD_NOW);
+        if (g_legacy_socket_ril != nullptr) {
+            auto start_legacy_loop = reinterpret_cast<void (*)()>(
+                    dlsym(g_legacy_socket_ril, "RIL_startEventLoop"));
+            register_legacy_sockets = reinterpret_cast<void (*)(const RIL_RadioFunctions*)>(
+                    dlsym(g_legacy_socket_ril, "RIL_registerSocket"));
+            g_legacy_complete = reinterpret_cast<RilCompleteFn>(
+                    dlsym(g_legacy_socket_ril, "RIL_onRequestComplete"));
+            g_legacy_ims_complete = reinterpret_cast<RilCompleteFn>(
+                    dlsym(g_legacy_socket_ril, "IMS_RIL_onRequestComplete"));
+            g_legacy_ims_unsol = reinterpret_cast<RilUnsolFn>(
+                    dlsym(g_legacy_socket_ril, "IMS_RIL_onUnsolicitedResponse"));
+            g_legacy_channel = reinterpret_cast<int (*)(RIL_Token)>(
+                    dlsym(g_legacy_socket_ril, "RIL_queryMyChannelId"));
+            for (const char* socket : {"rild-ims", "rild-mal", "rild-mal-at", "rild-debug",
+                                       "rild-oem", "rild-atci", "rild-mbim", "rild-vsim"}) {
+                const std::string legacy = "ANDROID_SOCKET_" + std::string(socket);
+                std::string modern = legacy;
+                std::replace(modern.begin(), modern.end(), '-', '_');
+                if (const char* fd = getenv(modern.c_str())) {
+                    setenv(legacy.c_str(), fd, 0);
+                }
+            }
+            if (start_legacy_loop != nullptr) {
+                start_legacy_loop();
+            }
+        }
+    }
     init_mtk_env(&g_mtk_env, env, true);
     std::vector<char*> filtered;
     build_filtered_args(argc, argv, &filtered);
@@ -617,6 +673,14 @@ const RIL_RadioFunctions* RIL_Init(const AospRilEnv* env, int argc, char** argv)
     g_vendor_funcs = init_socket(&g_mtk_env, static_cast<int>(filtered.size()) - 1, filtered.data());
     if (g_vendor_funcs == nullptr) {
         return nullptr;
+    }
+    if (register_legacy_sockets != nullptr) {
+        auto* ims_callbacks = static_cast<RIL_RadioFunctions*>(
+                dlsym(g_legacy_socket_ril, "_ZN7android21ims_s_callbacksSocketE"));
+        if (ims_callbacks != nullptr) {
+            *ims_callbacks = *g_vendor_funcs;
+        }
+        register_legacy_sockets(g_vendor_funcs);
     }
     g_shim_funcs = *g_vendor_funcs;
     g_shim_funcs.onRequest = shim_on_request;
@@ -691,12 +755,17 @@ int RIL_queryMyProxyIdByThread() {
     return 0;
 }
 
-void IMS_RIL_onRequestComplete(RIL_Token /* t */, RIL_Errno /* e */,
-                               void* /* response */, size_t /* responselen */) {
+void IMS_RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t responselen) {
+    if (g_legacy_ims_complete != nullptr) {
+        g_legacy_ims_complete(t, e, response, responselen);
+    }
 }
 
-void IMS_RIL_onUnsolicitedResponse(int /* unsolResponse */, const void* /* data */,
-                                   size_t /* datalen */, RIL_SOCKET_ID /* socket_id */) {
+void IMS_RIL_onUnsolicitedResponse(int unsolResponse, const void* data,
+                                   size_t datalen, RIL_SOCKET_ID socket_id) {
+    if (g_legacy_ims_unsol != nullptr) {
+        g_legacy_ims_unsol(unsolResponse, data, datalen, socket_id);
+    }
 }
 
 void RIL_UpdateToVT(int /* vtType */, int /* msgId */, const void* /* data */,
