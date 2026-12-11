@@ -1,0 +1,6 @@
+cc_library_shared {
+    name: "libx620_volte_compat",
+    srcs: ["legacy_memory.c"],
+    compile_multilib: "32",
+    cflags: ["-Wall", "-Wextra", "-Werror", "-fno-builtin"],
+}
