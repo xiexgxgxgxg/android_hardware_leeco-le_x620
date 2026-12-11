@@ -14,6 +14,7 @@
 #define ANDROID_SIM_COUNT_2
 #endif
 
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <stddef.h>
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -52,6 +54,7 @@ constexpr const char* kVendorRilPath = "/system/lib64/mtk-ril.so";
 constexpr int kMtkChannelsPerSlot = 6;
 constexpr int kBootupRetryMax = 40;
 constexpr long kBootupRetryUs = 250000;
+constexpr size_t kMtkDataCallStride = 4176;
 
 struct MtkRilEnv {
     void (*OnRequestComplete)(RIL_Token t, RIL_Errno e, void* response, size_t responselen);
@@ -84,6 +87,14 @@ struct MtkInitialAttachApn {
 struct MtkDataCallToken {
     const int* command;
     RIL_Token request_token;
+};
+
+struct MtkPdnConfiguration {
+    int bearer_qos[6];
+    int emergency;
+    int pcscf_discovery;
+    int ims_signaling;
+    int handover;
 };
 
 static_assert(offsetof(MtkInitialAttachApn, operator_numeric) == 40);
@@ -317,6 +328,78 @@ bool repack_signal_strength(const void* data, size_t datalen, RIL_SignalStrength
     return true;
 }
 
+struct DataCallResponses {
+    std::vector<RIL_Data_Call_Response_v11> calls;
+    std::vector<std::string> pcscf_addresses;
+};
+
+std::string normalize_pcscf_addresses(const char* raw) {
+    std::string result;
+    std::string_view remaining(raw);
+    while (!remaining.empty()) {
+        const size_t space = remaining.find(' ');
+        const auto address = remaining.substr(0, space);
+        remaining.remove_prefix(space == remaining.npos ? remaining.size() : space + 1);
+        if (address.empty()) {
+            continue;
+        }
+        if (!result.empty()) {
+            result += ' ';
+        }
+        // TS 27.007 renders IPv6 as sixteen decimal octets in CGCONTRDP.
+        // Android's radio interface expects the usual colon-separated form.
+        if (std::count(address.begin(), address.end(), '.') == 15) {
+            std::array<uint8_t, 16> bytes;
+            const char* part = address.data();
+            const char* end = part + address.size();
+            size_t length = 0;
+            for (auto& byte : bytes) {
+                unsigned int value = 0;
+                const auto parsed = std::from_chars(part, end, value);
+                if (parsed.ec != std::errc{} || value > UINT8_MAX ||
+                    (parsed.ptr != end && *parsed.ptr != '.')) {
+                    break;
+                }
+                byte = static_cast<uint8_t>(value);
+                ++length;
+                part = parsed.ptr == end ? end : parsed.ptr + 1;
+            }
+            char address_text[INET6_ADDRSTRLEN];
+            if (length == bytes.size() && part == end &&
+                inet_ntop(AF_INET6, bytes.data(), address_text, sizeof(address_text)) != nullptr) {
+                result += address_text;
+                continue;
+            }
+        }
+        result += address;
+    }
+    return result;
+}
+
+bool repack_data_calls(const void* data, size_t datalen, DataCallResponses* out) {
+    if (data == nullptr || datalen == 0 || datalen % kMtkDataCallStride != 0) {
+        return false;
+    }
+    const size_t count = datalen / kMtkDataCallStride;
+    out->calls.resize(count);
+    out->pcscf_addresses.resize(count);
+    const auto* bytes = static_cast<const char*>(data);
+    // The MTK records have the same fields through pcscf, followed by
+    // MediaTek bearer data in place of the AOSP MTU field.
+    constexpr size_t kCommonFields = offsetof(RIL_Data_Call_Response_v11, mtu);
+    static_assert(kCommonFields == 64);
+    for (size_t i = 0; i < count; ++i) {
+        auto& call = out->calls[i];
+        memcpy(&call, bytes + i * kMtkDataCallStride, kCommonFields);
+        if (call.pcscf != nullptr && *call.pcscf != '\0') {
+            auto& pcscf = out->pcscf_addresses[i];
+            pcscf = normalize_pcscf_addresses(call.pcscf);
+            call.pcscf = pcscf.data();
+        }
+    }
+    return true;
+}
+
 void init_mtk_env(MtkRilEnv* out, const AospRilEnv* env, bool use_shim_complete) {
     out->OnRequestComplete = use_shim_complete ? RIL_onRequestComplete : env->OnRequestComplete;
     out->OnUnsolicitedResponse = RIL_onUnsolicitedResponseSocket;
@@ -429,6 +512,25 @@ void* load_vendor_ril() {
 
 extern "C" {
 
+int definePdnCtx(const MtkPdnConfiguration* config, const char* apn, int protocol,
+                 int cid, int auth, const char* user, const char* password, void* channel) {
+    using DefinePdnFn = decltype(&definePdnCtx);
+    static const auto vendor_define = reinterpret_cast<DefinePdnFn>(
+            dlsym(g_vendor_handle, "definePdnCtx"));
+    MtkPdnConfiguration ims_config{};
+    if (g_legacy_socket_ril != nullptr && apn != nullptr && strcasecmp(apn, "ims") == 0) {
+        if (config != nullptr) {
+            ims_config = *config;
+        }
+        // The MAL manager replaces the setup request's flags with its cached
+        // profile before constructing CGDCONT.
+        ims_config.pcscf_discovery = 1;
+        ims_config.ims_signaling = 1;
+        config = &ims_config;
+    }
+    return vendor_define(config, apn, protocol, cid, auth, user, password, channel);
+}
+
 void RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t responselen) {
     RilCompleteFn next_fn = resolve_aosp_complete();
     if (next_fn == nullptr) {
@@ -525,6 +627,15 @@ void RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t resp
     if (request == -1 && g_legacy_complete != nullptr) {
         g_legacy_complete(t, e, response, responselen);
         return;
+    }
+
+    if ((request == RIL_REQUEST_SETUP_DATA_CALL || request == RIL_REQUEST_DATA_CALL_LIST) &&
+        e == RIL_E_SUCCESS) {
+        DataCallResponses packed;
+        if (repack_data_calls(response, responselen, &packed)) {
+            next_fn(t, e, packed.calls.data(), packed.calls.size() * sizeof(packed.calls.front()));
+            return;
+        }
     }
 
     if (request == RIL_REQUEST_GET_SIM_STATUS && response != nullptr &&
@@ -730,6 +841,14 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
         fn(unsolResponse, repacked.empty() ? nullptr : repacked.data(),
            repacked.size() * sizeof(RIL_CellInfo_v12), socket_id);
         return;
+    }
+    if (unsolResponse == RIL_UNSOL_DATA_CALL_LIST_CHANGED) {
+        DataCallResponses packed;
+        if (repack_data_calls(data, datalen, &packed)) {
+            fn(unsolResponse, packed.calls.data(),
+               packed.calls.size() * sizeof(packed.calls.front()), socket_id);
+            return;
+        }
     }
     fn(unsolResponse, data, datalen, socket_id);
 }
