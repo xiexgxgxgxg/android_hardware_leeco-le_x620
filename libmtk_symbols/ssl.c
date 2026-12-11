@@ -1,5 +1,15 @@
 #include <openssl/ssl.h>
 
+// The stock MTK A-GPS daemon still imports these OpenSSL 1.0 symbols.
+// Keep the legacy call sites on TLS 1.2 without enabling SSLv3.
+const SSL_METHOD *SSLv3_client_method(void) {
+    return TLSv1_2_client_method();
+}
+
+const SSL_METHOD *SSLv3_server_method(void) {
+    return TLSv1_2_server_method();
+}
+
 long SSL_ctrl(SSL *s, int cmd, long larg, void *parg) {
     (void)larg;
     (void)parg;

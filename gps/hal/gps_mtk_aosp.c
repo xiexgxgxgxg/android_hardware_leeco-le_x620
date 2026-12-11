@@ -66,6 +66,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <linux/mtk_agps_common.h>
 #include <private/android_filesystem_config.h>
 // #include <linux/mtgpio.h>
@@ -126,12 +127,11 @@
 #  define VER(...)    ((void)0)
 #endif
 #define SEM 0
-#define NEED_IPC_WITH_CODEC 1
+#define NEED_IPC_WITH_CODEC 0
 #if (NEED_IPC_WITH_CODEC)
 #include <private/android_filesystem_config.h>
 #define EVDO_CODEC_SOC      "/data/misc/codec_sock"
 #endif
-static int flag_unlock = 0;
 GpsStatus sta;
 
 #define GPS_AOSP_MODE
@@ -395,7 +395,6 @@ typedef struct {
 } mnl_agps_agps_location;
 
 
-#define M_START 0
 #define M_STOP 1
 #define M_CLEANUP 2
 #define M_INIT  3
@@ -577,23 +576,20 @@ static int get_prop()
     return ret;
 }
 
-static void get_condition(SYNC_LOCK_T *lock)
+static int get_condition(SYNC_LOCK_T *lock)
 {
-    int ret = 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += 2;
 
-    ret = pthread_mutex_lock(&(lock->mutx));
-    DBG("ret mutex lock = %d\n", ret);
-
-    while (!lock->condtion) {
-        ret = pthread_cond_wait(&(lock->con), &(lock->mutx));
-        DBG("ret cond wait = %d\n" , ret);
+    pthread_mutex_lock(&lock->mutx);
+    int result = 0;
+    while (!lock->condtion && result == 0) {
+        result = pthread_cond_clockwait(&lock->con, &lock->mutx, CLOCK_MONOTONIC, &deadline);
     }
-
     lock->condtion = 0;
-    ret = pthread_mutex_unlock(&(lock->mutx));
-    DBG("ret mutex unlock = %d\n", ret);
-
-    return;
+    pthread_mutex_unlock(&lock->mutx);
+    return result;
 }
 
 static void release_condition(SYNC_LOCK_T *lock)
@@ -692,7 +688,7 @@ int mtk_daemon_send(int sockfd, void* dest, char* buf, int size) {
     addr_len = (offsetof(struct sockaddr_un, sun_path) + strlen(soc_addr.sun_path) + 1);
 
     DBG("mtk_daemon_send %d", sockfd);
-    while ((len = sendto(sockfd, buf, size, 0,
+    while ((len = sendto(sockfd, buf, size, MSG_DONTWAIT,
         (const struct sockaddr *)&soc_addr, (socklen_t)addr_len)) == -1) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN) {
@@ -1684,7 +1680,7 @@ typedef struct {
     int                     test_time;
     int                     epoll_hd;
     int                     flag;
-    int                     start_flag;
+    atomic_int              start_flag;
    //   int                     thread_exit_flag;
 #if NEED_IPC_WITH_CODEC
     int                     sock_codec;
@@ -2391,7 +2387,8 @@ nmea_reader_parse(NmeaReader* const r)
 
     if (gps_mode == 0) {
 	//TODO: transform GnssSvStatus_mtk to GnssSvStatus ??
-        if (r->sv_status_gnss.num_svs != 0 && gps_nmea_end_tag) {
+        if (r->sv_status_gnss.num_svs != 0 && gps_nmea_end_tag &&
+            callback_backup_mtk.base.gnss_sv_status_cb) {
 //	    GnssSvStatus gnss_status;
             DBG("r->sv_status_gnss.num_svs = %d, gps_nmea_end_tag = %d", r->sv_status_gnss.num_svs, gps_nmea_end_tag);
 	    r->sv_status_gnss.size = sizeof(GnssSvStatus);
@@ -2402,7 +2399,8 @@ nmea_reader_parse(NmeaReader* const r)
             memset(sv_used_in_fix, 0, 256*sizeof(int));
         }
     } else {
-        if (r->sv_status_gps.num_svs != 0 && gps_nmea_end_tag) {
+        if (r->sv_status_gps.num_svs != 0 && gps_nmea_end_tag &&
+            callback_backup_mtk.base.sv_status_cb) {
             int idx;
             DBG("r->sv_status_gps.num_svs = %d, gps_nmea_end_tag = %d", r->sv_status_gps.num_svs, gps_nmea_end_tag);
             for (idx = 0; idx < r->sv_status_gps.num_svs; idx++) {
@@ -2442,22 +2440,33 @@ nmea_reader_addc(NmeaReader* const r, int  c)
     r->pos       += 1;
 
     if (c == '\n') {
+        // The HIDL adapter treats the NMEA bytes as a terminated string.
+        r->in[r->pos] = '\0';
         nmea_reader_parse(r);
 
-        DBG("start nmea_cb\n");
-        callback_backup_mtk.base.nmea_cb(r->fix.timestamp, r->in, r->pos);
+        if (callback_backup_mtk.base.nmea_cb) {
+            callback_backup_mtk.base.nmea_cb(r->fix.timestamp, r->in, r->pos);
+        }
         r->pos = 0;
     }
 }
 
 
 static void
-gps_state_done(GpsState*  s)
+finish_navigation(GpsState* state)
 {
-    char   cmd = CMD_QUIT;
+    if (!atomic_exchange(&state->start_flag, 0)) return;
 
-    write(s->control[0], &cmd, 1);
-    get_condition(&lock_for_sync[M_CLEANUP]);
+    GpsStatus status = { .size = sizeof(status), .status = GPS_STATUS_SESSION_END };
+    callback_backup_mtk.base.status_cb(&status);
+    status.status = GPS_STATUS_ENGINE_OFF;
+    callback_backup_mtk.base.status_cb(&status);
+    callback_backup_mtk.base.release_wakelock_cb();
+}
+
+static void
+gps_state_close_fds(GpsState* s)
+{
     close(s->control[0]); s->control[0] = -1;
     close(s->control[1]); s->control[1] = -1;
     close(s->fd); s->fd = -1;
@@ -2467,8 +2476,22 @@ gps_state_done(GpsState*  s)
     close(s->sock_codec); s->sock_codec = -1;
 #endif
     s->init = 0;
+}
+
+static void
+gps_state_done(GpsState* s)
+{
+    const char cmd = CMD_QUIT;
+    if (TEMP_FAILURE_RETRY(send(s->control[0], &cmd, 1, MSG_DONTWAIT | MSG_NOSIGNAL)) != 1) {
+        shutdown(s->control[0], SHUT_WR);
+    }
+    if (get_condition(&lock_for_sync[M_CLEANUP]) != 0) {
+        ERR("GPS worker did not exit\n");
+        return;
+    }
+    pthread_join(s->thread, NULL);
+    gps_state_close_fds(s);
     s->test_time -= 1;
-    return;
 }
 
 
@@ -3333,7 +3356,9 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
             // no need currently
             (void)buff_get_int(buff, &offset);
             agps_status.size = sizeof(agps_status);
-            g_agps_ctx.agps_callbacks->status_cb(&agps_status);
+            if (g_agps_ctx.agps_callbacks && g_agps_ctx.agps_callbacks->status_cb) {
+                g_agps_ctx.agps_callbacks->status_cb(&agps_status);
+            }
             break;
         }
         case MNL_AGPS_CMD_DATA_CONN_REQ2: {
@@ -3345,7 +3370,9 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
             buff_get_struct(&agps_status.addr, sizeof(struct sockaddr_storage), buff, &offset);
             // no need currently
             (void)buff_get_int(buff, &offset);
-            g_agps_ctx.agps_callbacks->status_cb(&agps_status);
+            if (g_agps_ctx.agps_callbacks && g_agps_ctx.agps_callbacks->status_cb) {
+                g_agps_ctx.agps_callbacks->status_cb(&agps_status);
+            }
             break;
         }
         case MNL_AGPS_CMD_DATA_CONN_RELEASE: {
@@ -3355,17 +3382,23 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
             // agps_status.ipaddr = buff_get_int(buff, &offset);
             agps_status.size = sizeof(agps_status);
             DBG("AGPS data connection release with AGpsStatus_v1");
-            g_agps_ctx.agps_callbacks->status_cb(&agps_status);
+            if (g_agps_ctx.agps_callbacks && g_agps_ctx.agps_callbacks->status_cb) {
+                g_agps_ctx.agps_callbacks->status_cb(&agps_status);
+            }
             break;
         }
         case MNL_AGPS_CMD_REQUEST_SET_ID: {
             int flags = buff_get_int(buff, &offset);
-            g_agps_ctx.agps_ril_callbacks->request_setid(flags);
+            if (g_agps_ctx.agps_ril_callbacks && g_agps_ctx.agps_ril_callbacks->request_setid) {
+                g_agps_ctx.agps_ril_callbacks->request_setid(flags);
+            }
             break;
         }
         case MNL_AGPS_CMD_REQUEST_REFLOC: {
             int flags = buff_get_int(buff, &offset);
-            g_agps_ctx.agps_ril_callbacks->request_refloc(flags);
+            if (g_agps_ctx.agps_ril_callbacks && g_agps_ctx.agps_ril_callbacks->request_refloc) {
+                g_agps_ctx.agps_ril_callbacks->request_refloc(flags);
+            }
             break;
         }
         case MNL_AGPS_CMD_AGPS_LOC: {   // 235
@@ -3442,24 +3475,10 @@ void mnld_to_gps_handler(int fd, GpsState* s) {   // from AGPSD->MNLD->HAL->FWK
             mtk_gps_send_location_to_mnl();
             break;
         }
-        case HAL_CMD_MNL_DIE:{
-            DBG("MNLD died!!");
-            flag_unlock = 0;
-            // GpsStatus sta;
-            // Modify to global
-            sta.status = GPS_STATUS_SESSION_END;
-            callback_backup_mtk.base.status_cb(&sta);
-            DBG("sta.status = GPS_STATUS_SESSION_END\n");
-            sta.status = GPS_STATUS_ENGINE_OFF;
-            DBG("sta.status = GPS_STATUS_ENGINE_OFF\n");
-            callback_backup_mtk.base.status_cb(&sta);
+        case HAL_CMD_MNL_DIE:
+            finish_navigation(s);
             release_condition(&lock_for_sync[M_STOP]);
-            callback_backup_mtk.base.release_wakelock_cb();
-            s->start_flag = 0;
-            DBG("s->start_flag = 0\n");
-            DBG("HAL_CMD_MNL_DIE has been receiving from MNLD, release lock let stop done\n");
             break;
-        }
         case HAL_CMD_GPS_ICON:{
             int status = buff_get_int(buff, &offset);
             DBG("ICON STATUS = %d", status);
@@ -3679,7 +3698,9 @@ gps_state_thread(void*  arg)
 #endif
     int         gps_fd     = state->fd;
     int         control_fd = state->control[1];
+#ifdef GPS_AT_COMMAND
     int         atc_fd = state->sockfd;
+#endif
 
     int epoll_fd = state->epoll_hd;
 #ifdef GPS_AT_COMMAND
@@ -3737,12 +3758,12 @@ gps_state_thread(void*  arg)
         errno, strerror(errno));
 #endif
        //  register control file descriptors for polling
-    if (epoll_register(epoll_fd, control_fd) < 0)
-        ERR("epoll register control_fd error, error num is %d\n, message is %s\n", errno, strerror(errno));
-    if (epoll_register(epoll_fd, gps_fd) < 0)
-        ERR("epoll register control_fd error, error num is %d\n, message is %s\n", errno, strerror(errno));
+    if (epoll_register(epoll_fd, control_fd) < 0 || epoll_register(epoll_fd, gps_fd) < 0)
+        goto Exit;
+#ifdef GPS_AT_COMMAND
     if (epoll_register(epoll_fd, atc_fd) < 0)
-        ERR("epoll register control_fd error, error num is %d\n, message is %s\n", errno, strerror(errno));
+        goto Exit;
+#endif
 
     DBG("gps thread running: PPID[%d], PID[%d]\n", getppid(), getpid());
     release_condition(&lock_for_sync[M_INIT]);
@@ -3791,7 +3812,7 @@ gps_state_thread(void*  arg)
                         ret = read(fd, &cmd, 1);
                     } while (ret < 0 && errno == EINTR);
 
-                    if (cmd == CMD_QUIT) {
+                    if (ret <= 0 || cmd == CMD_QUIT) {
                         DBG("gps thread quitting on demand");
                         goto Exit;
                     }
@@ -3826,7 +3847,9 @@ gps_state_thread(void*  arg)
 #if EPO_SUPPORT
                     else if (cmd == CMD_DOWNLOAD) {
                         DBG("Send download request in HAL.");
-                        mGpsXtraCallbacks.download_request_cb();
+                        if (mGpsXtraCallbacks.download_request_cb) {
+                            mGpsXtraCallbacks.download_request_cb();
+                        }
                     }
 #endif
                     else if (cmd == CMD_STOP) {
@@ -3842,11 +3865,6 @@ gps_state_thread(void*  arg)
                     }
                 }
                 else if (fd == gps_fd) {
-                    if (!flag_unlock) {
-                        release_condition(&lock_for_sync[M_START]);
-                        flag_unlock = 1;
-                        DBG("got first NMEA sentence, release lock to set state ENGINE ON, SESSION BEGIN");
-                    }
                     VER("gps fd event");
                     if (report_time_interval > ++count) {
                         DBG("[trace]count is %f\n", count);
@@ -3878,6 +3896,7 @@ gps_state_thread(void*  arg)
                         } else
                             DBG("post semaphore, read done\n");
 #endif
+                        if (ret == 0) break;
                         if (ret < 0) {
                             if (errno == EINTR)
                                 continue;
@@ -3989,21 +4008,23 @@ Exit:
 }
 
 
-static void
-gps_state_init(GpsState*  state)
+static int
+gps_state_init(GpsState* state)
 {
     state->control[0] = -1;
     state->control[1] = -1;
-    state->fd         = -1;
+    state->fd = -1;
+    state->sockfd = -1;
+    state->epoll_hd = -1;
 
-    state->fd = open(GPS_CHANNEL_NAME, O_RDONLY);    // support poll behavior
-    int epoll_fd   = epoll_create(2);
-    state->epoll_hd = epoll_fd;
-
-    if (state->fd < 0) {
-        ERR("no gps hardware detected: %s:%d, %s", GPS_CHANNEL_NAME, state->fd, strerror(errno));
-        return;
-    }
+    struct stat channel;
+    if (stat(GPS_CHANNEL_NAME, &channel) < 0) return -errno;
+    // Keep a FIFO writer open so MNLD can restart without hanging up the reader.
+    state->fd = open(GPS_CHANNEL_NAME,
+            (S_ISFIFO(channel.st_mode) ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC);
+    if (state->fd < 0) return -errno;
+    state->epoll_hd = epoll_create1(EPOLL_CLOEXEC);
+    if (state->epoll_hd < 0) goto Fail;
 
     if (mtk_init() != 0) {
         ERR("could not initiaize mtk !!");
@@ -4044,10 +4065,11 @@ gps_state_init(GpsState*  state)
     }
 
     DBG("gps state initialized, the thread is %d\n", (int)state->thread);
-    return;
+    return 0;
 
 Fail:
-    gps_state_done(state);
+    gps_state_close_fds(state);
+    return -1;
 }
 
 
@@ -4125,8 +4147,11 @@ mtk_gps_init(GpsCallbacks* callbacks)
     }
     s->callbacks = callback_backup_mtk.base;
 
-    gps_state_init(s);
-    get_condition(&lock_for_sync[M_INIT]);
+    if (gps_state_init(s) != 0) return -1;
+    if (get_condition(&lock_for_sync[M_INIT]) != 0) {
+        gps_state_done(s);
+        return -1;
+    }
     usleep(1000*1);
     s->init = 1;
     DBG("Set GPS_CAPABILITY_SCHEDULING \n");
@@ -4258,19 +4283,13 @@ mtk_gps_start()
 {
     GpsState*  s = _gps_state;
     int err;
-    int count=0;
 
     if (!s->init) {
         ERR("%s: called with uninitialized state !!", __FUNCTION__);
         return -1;
     }
 
-    DBG("mtk_gps_start enter while loop");
-    while (s->start_flag == 1) {
-        usleep(100000);
-        count++;
-        DBG("mtk_gps_start:start_flag = %d delay=%d \n", s->start_flag, count*100);
-    }
+    if (s->start_flag == 1) return 0;
 
     if ((err = mtk_start())) {
         ERR("mtk_start err = %d", err);
@@ -4324,8 +4343,6 @@ mtk_gps_start()
        }
     }
 #endif
-    get_condition(&lock_for_sync[M_START]);
-    DBG("HAL thread has initialiazed\n");
     gps_state_start(s);
 
     sta.status = GPS_STATUS_ENGINE_ON;
@@ -4336,9 +4353,6 @@ mtk_gps_start()
     callback_backup_mtk.base.status_cb(&sta);
 
     callback_backup_mtk.base.acquire_wakelock_cb();   // avoid cpu to sleep
-    if (lock_for_sync[M_STOP].condtion == 1) {
-        lock_for_sync[M_STOP].condtion = 0;    // make sure gps_stop has set state to GPS_STATUS_ENGINE_OFF in next time
-    }
     s->start_flag = 1;
     DBG("s->start_flag = 1\n");
     return 0;
@@ -4466,28 +4480,24 @@ mtk_gps_stop()
 {
     GpsState*  s = _gps_state;
     int err;
-    int count=0;
 
     if (!s->init) {
         ERR("%s: called with uninitialized state !!", __FUNCTION__);
         return -1;
     }
 
-    DBG("mtk_gps_stop enter while loop");
-    while (s->start_flag == 0) {
-        usleep(100000);
-        count++;
-        DBG("mtk_gps_stop:start_flag = %d delay=%d \n", s->start_flag, count*100);
-    }
+    if (s->start_flag == 0) return 0;
 
-    if ((err = mtk_stop())) {
-        ERR("mtk_stop err = %d", err);
-        return -1;
-    }
-
-    TRC();
+    SYNC_LOCK_T* stop = &lock_for_sync[M_STOP];
+    pthread_mutex_lock(&stop->mutx);
+    stop->condtion = 0;
+    pthread_mutex_unlock(&stop->mutx);
+    err = mtk_stop();
     gps_state_stop(s);
-    return 0;
+    if (err != 0 || get_condition(stop) != 0) {
+        finish_navigation(s);
+    }
+    return err;
 }
 
 static int
