@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -79,6 +80,11 @@ struct MtkInitialAttachApn {
     int can_handle_ims;
 };
 
+struct MtkDataCallToken {
+    const int* command;
+    RIL_Token request_token;
+};
+
 static_assert(offsetof(MtkInitialAttachApn, operator_numeric) == 40);
 static_assert(offsetof(MtkInitialAttachApn, can_handle_ims) == 48);
 
@@ -121,6 +127,7 @@ MtkRilEnv g_mtk_sap_env = {};
 std::mutex g_token_mutex;
 std::unordered_map<RIL_Token, PendingTokenInfo> g_token_info;
 std::unordered_map<RIL_Token, InternalTokenInfo> g_internal_tokens;
+std::unordered_map<RIL_Token, std::unique_ptr<MtkDataCallToken>> g_data_call_tokens;
 
 RilCompleteFn resolve_aosp_complete() {
     static RilCompleteFn next_fn = nullptr;
@@ -190,6 +197,13 @@ int shim_query_my_channel_id(RIL_Token t) {
         int slot = static_cast<int>(iit->second.job->socket_id);
         return (slot >= 0 && slot < SIM_COUNT) ? (slot * kMtkChannelsPerSlot) : 0;
     }
+    auto data_call = g_data_call_tokens.find(t);
+    if (data_call != g_data_call_tokens.end()) {
+        auto pending = g_token_info.find(data_call->second->request_token);
+        if (pending != g_token_info.end()) {
+            return static_cast<int>(pending->second.socket_id) * kMtkChannelsPerSlot;
+        }
+    }
     return 0;
 }
 
@@ -228,11 +242,22 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
         data = &mtk_apn;
         datalen = sizeof(mtk_apn);
     }
+    RIL_Token vendor_token = t;
     {
         std::lock_guard<std::mutex> lock(g_token_mutex);
         g_token_info[t] = {request, socket_id, 0};
+        if (request == RIL_REQUEST_SETUP_DATA_CALL) {
+            // The MediaTek MAL check reads a command pointer from the first
+            // word. The AOSP request starts with the framework serial number.
+            static constexpr int kSetupDataCallCommand = RIL_REQUEST_SETUP_DATA_CALL;
+            auto token = std::make_unique<MtkDataCallToken>();
+            token->command = &kSetupDataCallCommand;
+            token->request_token = t;
+            vendor_token = token.get();
+            g_data_call_tokens.emplace(vendor_token, std::move(token));
+        }
     }
-    g_vendor_funcs->onRequest(request, data, datalen, t, socket_id);
+    g_vendor_funcs->onRequest(request, data, datalen, vendor_token, socket_id);
 }
 
 bool repack_signal_strength(const void* data, size_t datalen, RIL_SignalStrength_v10* out) {
@@ -448,6 +473,11 @@ void RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t resp
     int retries = 0;
     {
         std::lock_guard<std::mutex> lock(g_token_mutex);
+        auto data_call = g_data_call_tokens.find(t);
+        if (data_call != g_data_call_tokens.end()) {
+            t = data_call->second->request_token;
+            g_data_call_tokens.erase(data_call);
+        }
         auto it = g_token_info.find(t);
         if (it != g_token_info.end()) {
             request = it->second.request;
