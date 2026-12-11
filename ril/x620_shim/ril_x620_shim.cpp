@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -241,6 +242,20 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
                    apn.password ? apn.password : "", operator_numeric.c_str(), 0};
         data = &mtk_apn;
         datalen = sizeof(mtk_apn);
+    }
+    constexpr size_t kAospDataCallArgCount = 7;
+    std::array<const char*, kAospDataCallArgCount + 1> data_call_args;
+    if (request == RIL_REQUEST_SETUP_DATA_CALL) {
+        if (data == nullptr || datalen != kAospDataCallArgCount * sizeof(const char*)) {
+            RIL_onRequestComplete(t, RIL_E_INVALID_ARGUMENTS, nullptr, 0);
+            return;
+        }
+        const auto* args = static_cast<const char* const*>(data);
+        std::copy_n(args, kAospDataCallArgCount, data_call_args.begin());
+        // MediaTek uses zero in the eighth field to allocate a modem interface.
+        data_call_args.back() = "0";
+        data = data_call_args.data();
+        datalen = data_call_args.size() * sizeof(const char*);
     }
     RIL_Token vendor_token = t;
     {
