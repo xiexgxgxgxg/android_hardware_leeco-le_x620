@@ -25,9 +25,11 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include <cutils/properties.h>
 #include <log/log.h>
 #include <telephony/ril.h>
 
@@ -66,6 +68,19 @@ struct PendingTokenInfo {
     RIL_SOCKET_ID socket_id;
     int retries;
 };
+
+struct MtkInitialAttachApn {
+    const char* apn;
+    const char* protocol;
+    int auth_type;
+    const char* username;
+    const char* password;
+    const char* operator_numeric;
+    int can_handle_ims;
+};
+
+static_assert(offsetof(MtkInitialAttachApn, operator_numeric) == 40);
+static_assert(offsetof(MtkInitialAttachApn, can_handle_ims) == 48);
 
 struct BasebandRetryState {
     RIL_Token token;
@@ -187,6 +202,31 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
         job->retries = 0;
         dispatch_device_identity_job(job);
         return;
+    }
+    MtkInitialAttachApn mtk_apn = {};
+    std::string operator_numeric;
+    if (request == RIL_REQUEST_SET_INITIAL_ATTACH_APN) {
+        if (data == nullptr || datalen != sizeof(RIL_InitialAttachApn)) {
+            RIL_onRequestComplete(t, RIL_E_INVALID_ARGUMENTS, nullptr, 0);
+            return;
+        }
+        const auto& apn = *static_cast<const RIL_InitialAttachApn*>(data);
+        char operators[PROPERTY_VALUE_MAX] = {};
+        property_get("gsm.sim.operator.numeric", operators, "");
+        const std::string_view values(operators);
+        const auto separator = values.find(',');
+        if (socket_id == RIL_SOCKET_1) {
+            operator_numeric = values.substr(0, separator);
+        } else if (separator != std::string_view::npos) {
+            operator_numeric = values.substr(separator + 1);
+        }
+        // The stock RIL expects two extra fields and compares the PLMN with strcmp.
+        // IMS setup remains delegated to a separate service.
+        mtk_apn = {apn.apn ? apn.apn : "", apn.protocol ? apn.protocol : "",
+                   apn.authtype, apn.username ? apn.username : "",
+                   apn.password ? apn.password : "", operator_numeric.c_str(), 0};
+        data = &mtk_apn;
+        datalen = sizeof(mtk_apn);
     }
     {
         std::lock_guard<std::mutex> lock(g_token_mutex);
