@@ -1,6 +1,11 @@
 cc_library_shared {
     name: "libx620_volte_compat",
-    srcs: ["legacy_memory.c", "legacy_sockets.c", "legacy_sim.c"],
+    srcs: [
+        "legacy_ipv6.c",
+        "legacy_memory.c",
+        "legacy_sim.c",
+        "legacy_sockets.c",
+    ],
     compile_multilib: "32",
     cflags: ["-Wall", "-Wextra", "-Werror", "-fno-builtin"],
     shared_libs: ["libdl"],
