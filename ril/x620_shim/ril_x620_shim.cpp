@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,10 @@ constexpr int kMtkChannelsPerSlot = 6;
 constexpr int kBootupRetryMax = 40;
 constexpr long kBootupRetryUs = 250000;
 constexpr size_t kMtkDataCallStride = 4176;
+constexpr int kMtkImsRegistrationInfo = 3033;
+constexpr int kMtkImsVoiceOverLte = 1;
+constexpr int kMtkImsDialSource = 1;
+constexpr int kMtkImsDialPending = 5;
 
 struct MtkRilEnv {
     void (*OnRequestComplete)(RIL_Token t, RIL_Errno e, void* response, size_t responselen);
@@ -128,12 +133,15 @@ using MtkRilSapInitFn = const RIL_RadioFunctions* (*)(const MtkRilEnv*, int, cha
 using RilCompleteFn = void (*)(RIL_Token, RIL_Errno, void*, size_t);
 using RilUnsolFn = void (*)(int, const void*, size_t, RIL_SOCKET_ID);
 using RilTimedCbFn = void (*)(RIL_TimedCallback, void*, const struct timeval*);
+using RilProxyTimedCbFn = void (*)(RIL_TimedCallback, void*, const struct timeval*, int);
 
 void* g_legacy_socket_ril = nullptr;
 RilCompleteFn g_legacy_complete = nullptr;
 RilCompleteFn g_legacy_ims_complete = nullptr;
 RilUnsolFn g_legacy_ims_unsol = nullptr;
 int (*g_legacy_channel)(RIL_Token) = nullptr;
+RilProxyTimedCbFn g_legacy_proxy_callback = nullptr;
+int (*g_legacy_proxy_for_thread)() = nullptr;
 
 void* g_vendor_handle = nullptr;
 const AospRilEnv* g_aosp_env = nullptr;
@@ -142,6 +150,7 @@ RIL_RadioFunctions g_shim_funcs = {};
 MtkRilEnv g_mtk_env = {};
 MtkRilEnv g_mtk_sap_env = {};
 
+std::array<std::atomic<bool>, SIM_COUNT> g_ims_voice_registered{};
 std::mutex g_token_mutex;
 std::unordered_map<RIL_Token, PendingTokenInfo> g_token_info;
 std::unordered_map<RIL_Token, InternalTokenInfo> g_internal_tokens;
@@ -166,7 +175,7 @@ void schedule_timed_callback(RIL_TimedCallback callback, void* param, long delay
             .tv_sec = delay_us / 1000000,
             .tv_usec = delay_us % 1000000,
     };
-    RIL_requestProxyTimedCallback(callback, param, &tv, 0);
+    g_aosp_env->RequestTimedCallback(callback, param, &tv);
 }
 
 void dispatch_device_identity_job(DeviceIdentityJob* job) {
@@ -226,6 +235,39 @@ int shim_query_my_channel_id(RIL_Token t) {
         return g_legacy_channel(t);
     }
     return 0;
+}
+
+void prepare_ims_test_dial(const RIL_Dial& dial, RIL_SOCKET_ID socket_id) {
+    const int slot = socket_id;
+    if (slot < 0 || slot >= SIM_COUNT || !g_ims_voice_registered[slot].load() ||
+        dial.address == nullptr) {
+        return;
+    }
+
+    // Reserve this path for the configured diagnostic number until the
+    // Android IMS service can classify and route calls itself.
+    char test_number[PROPERTY_VALUE_MAX] = {};
+    if (!property_get_bool("ro.debuggable", false) ||
+        property_get("debug.x620.ims_test_number", test_number, "") == 0 ||
+        strcmp(dial.address, test_number) != 0) {
+        return;
+    }
+
+    auto* dial_source = static_cast<int*>(dlsym(g_vendor_handle, "dial_source"));
+    auto* dispatch = static_cast<int*>(dlsym(g_vendor_handle, "dispatch_flag"));
+    auto* state = static_cast<int*>(dlsym(g_vendor_handle, "call_state"));
+    auto* active_slot = static_cast<int*>(dlsym(g_vendor_handle, "activeRilSktID"));
+    if (dial_source == nullptr || dispatch == nullptr || state == nullptr || active_slot == nullptr) {
+        return;
+    }
+
+    // Match EUI's DIALSOURCE_IMS selection while keeping the Android request
+    // token and completion path.
+    *dial_source = kMtkImsDialSource;
+    *dispatch = 1;
+    *active_slot = socket_id;
+    *state = kMtkImsDialPending;
+    RLOGI("Routing the registered IMS test call on socket %d", slot);
 }
 
 void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
@@ -302,6 +344,9 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
             vendor_token = token.get();
             g_data_call_tokens.emplace(vendor_token, std::move(token));
         }
+    }
+    if (request == RIL_REQUEST_DIAL && data != nullptr && datalen == sizeof(RIL_Dial)) {
+        prepare_ims_test_dial(*static_cast<const RIL_Dial*>(data), socket_id);
     }
     g_vendor_funcs->onRequest(request, data, datalen, vendor_token, socket_id);
 }
@@ -773,6 +818,10 @@ const RIL_RadioFunctions* RIL_Init(const AospRilEnv* env, int argc, char** argv)
             }
             if (start_legacy_loop != nullptr) {
                 start_legacy_loop();
+                g_legacy_proxy_callback = reinterpret_cast<RilProxyTimedCbFn>(
+                        dlsym(g_legacy_socket_ril, "RIL_requestProxyTimedCallback"));
+                g_legacy_proxy_for_thread = reinterpret_cast<int (*)()>(
+                        dlsym(g_legacy_socket_ril, "RIL_queryMyProxyIdByThread"));
             }
         }
     }
@@ -817,6 +866,12 @@ const RIL_RadioFunctions* RIL_SAP_Init(const AospRilEnv* env, int argc, char** a
 
 void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
                                      size_t datalen, RIL_SOCKET_ID socket_id) {
+    const int slot = socket_id;
+    if ((unsolResponse == RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED ||
+         unsolResponse == RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED) &&
+        slot >= 0 && slot < SIM_COUNT) {
+        g_ims_voice_registered[slot].store(false);
+    }
     if (unsolResponse >= 3000) {
         return;
     }
@@ -855,7 +910,11 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
 
 void RIL_requestProxyTimedCallback(RIL_TimedCallback callback, void* param,
                                    const struct timeval* relativeTime,
-                                   int /* proxyId */) {
+                                   int proxyId) {
+    if (g_legacy_proxy_callback != nullptr) {
+        g_legacy_proxy_callback(callback, param, relativeTime, proxyId);
+        return;
+    }
     static RilTimedCbFn fn = nullptr;
     if (fn == nullptr) {
         fn = reinterpret_cast<RilTimedCbFn>(dlsym(RTLD_DEFAULT, "RIL_requestTimedCallback"));
@@ -871,7 +930,7 @@ void RIL_requestProxyTimedCallback(RIL_TimedCallback callback, void* param,
 }
 
 int RIL_queryMyProxyIdByThread() {
-    return 0;
+    return g_legacy_proxy_for_thread != nullptr ? g_legacy_proxy_for_thread() : 0;
 }
 
 void IMS_RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t responselen) {
@@ -882,6 +941,15 @@ void IMS_RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t 
 
 void IMS_RIL_onUnsolicitedResponse(int unsolResponse, const void* data,
                                    size_t datalen, RIL_SOCKET_ID socket_id) {
+    const int slot = socket_id;
+    if (unsolResponse == kMtkImsRegistrationInfo && data != nullptr &&
+        datalen == 3 * sizeof(int) && slot >= 0 && slot < SIM_COUNT) {
+        const auto* registration = static_cast<const int*>(data);
+        if (registration[2] == slot) {
+            g_ims_voice_registered[slot].store(
+                    registration[0] == 1 && (registration[1] & kMtkImsVoiceOverLte) != 0);
+        }
+    }
     if (g_legacy_ims_unsol != nullptr) {
         g_legacy_ims_unsol(unsolResponse, data, datalen, socket_id);
     }
