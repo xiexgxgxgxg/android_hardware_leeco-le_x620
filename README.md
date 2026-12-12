@@ -2,7 +2,7 @@
 
 Install this repository at `hardware/leeco` in the Android 11 [X620 build](https://github.com/xiexgxgxgxg/android_device_leeco-le_x620/tree/lineage-18.1). It supplies MediaTek HAL code and ABI bridges for the legacy graphics, camera, radio, WLAN and GNSS components used by the device and vendor trees.
 
-The GNSS code currently handles session and NMEA reporting. Satellite acquisition and a hardware position fix still need open-sky verification. Work on SIM recognition and IMS registration continues in the device radio stack.
+The GNSS code currently handles session and NMEA reporting. Satellite acquisition and a hardware position fix still need open-sky verification. The experimental radio stack supports IMS on the selected LTE SIM.
 
 ## X620 VoLTE bring-up
 
@@ -14,7 +14,7 @@ Use the matching 32-bit `/system/lib/libmdfx.so` from the same EUI image (SHA-25
 
 In the single-SIM test with China Telecom in slot 1, the EUI RIL discarded mode 20 calls from the Android call list. The shim now preserves the modem's index and call state for the configured diagnostic number. The legacy RIL also needs an active framework socket reader to deliver dedicated bearer updates to MAL. Without those updates the media controller timed out after six seconds. The [diagnostic client](ril/x620_volte/diagnostics/) provides this reader and keeps the IMS network open.
 
-After reboot the dialer reached ACTIVE on 10000 and stayed connected for 14 seconds until local hangup. A separate phone-to-phone test confirmed outgoing calls. After the latest shim update, 10000 stayed connected until local hangup and Android acknowledged an incoming SMS to the modem. Answering an incoming call, remote hangup, two-way SMS delivery and simultaneous IMS on two SIMs still need verification. The modem assigned LTE capability to one SIM at a time in the dual-SIM experiments.
+After reboot the dialer reached ACTIVE on 10000 and stayed connected for 14 seconds until local hangup. A separate phone-to-phone test confirmed outgoing calls. After the latest shim update, 10000 stayed connected until local hangup and Android acknowledged an incoming SMS to the modem. Repeat incoming calls, remote hangup and two-way SMS tests after changing the primary SIM.
 
 ## X620 audio routing
 
@@ -22,12 +22,17 @@ The 32-bit vendor audio adapter loads the original EUI module from the system pa
 
 Thanks to **graineeg** for maintaining the LineageOS 14.1 HAL tree, to **LeEco and MediaTek** for the hardware interfaces, and to **Verevka, DeckerSU, AdrianoMartins, divis1969, xen0n and SamarV-121**, credited by the original device project. The **Android Open Source Project, CyanogenMod and LineageOS contributors** provided the platform foundation. [Upstream hardware tree](https://github.com/graineeg/android_hardware_leeco-le_x620/tree/cm-14.1) · [Original device credits](https://github.com/graineeg/android_device_leeco-le_x620/tree/cm-14.1)
 
-## X620 single-SIM capability switching
+## X620 primary SIM selection
 
-With one China Telecom SIM in tray 2 the modem switched the LTE capability
-from tray 1 to tray 2. On the updated debug build, a reboot with tray 2
-populated selected it for voice, data and SMS. The cellular interface
-passed a network probe and an IMS call to 10000 stayed active until local
-hangup. The [single-SIM test](ril/x620_volte/diagnostics/) uses the existing
-EUI services and the device RIL shim. Verify the reverse tray change,
-incoming calls and two-way SMS on hardware. Dual-SIM selection is pending.
+The [debug IMS client](ril/x620_volte/diagnostics/) uses the EUI services and
+the X620 RIL shim. With one SIM, either tray can own LTE. With two SIMs,
+open Settings → Network & internet → Mobile network, select the desired
+SIM, enable mobile data and confirm the switch. The client waits until
+the modem and Android agree on the data SIM, then sets it as the default
+for voice and SMS. If Android has no default data SIM, choose one first.
+
+With two China Telecom cards installed, both trays passed cellular data
+and IMS calls to 10000 in turn. The secondary protocol is GSM only. Neither
+China Telecom card registered on that protocol in this test. The current
+configuration provides one LTE/IMS registration at a time. Secondary standby
+requires compatible GSM service and remains unverified.

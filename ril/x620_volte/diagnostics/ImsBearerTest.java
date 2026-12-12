@@ -17,7 +17,7 @@ import android.os.Messenger;
 import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.os.SystemProperties;
-import android.telephony.SubscriptionInfo;
+import android.util.Log;
 
 import com.android.internal.telephony.ISub;
 import com.android.internal.telephony.ITelephony;
@@ -38,19 +38,21 @@ public final class ImsBearerTest {
     private static final int IMS_ENABLE = 900003;
     private static final int IMS_BEARER_REQUEST = 900008;
     private static final int IMS_BEARER_RESPONSE = 900009;
+    private static final int IMS_RELEASE_REQUEST = 900011;
+    private static final int IMS_RELEASE_RESPONSE = 900012;
     private static final int IMS_PUBLIC_IDENTITY = 900401;
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1 || !SystemProperties.getBoolean("ro.debuggable", false)) {
             throw new IllegalArgumentException("Expected the LTE subscription ID on a debug build");
         }
-        int slot = singleSlot();
+        int slot = primarySlot();
         if ("--radio-events".equals(args[0])) {
             drainRadioEvents(slot);
             return;
         }
         int subscription = activeSubscription(slot);
-        if (!"--single".equals(args[0]) && Integer.parseInt(args[0]) != subscription) {
+        if (!"--primary".equals(args[0]) && !"--single".equals(args[0]) && Integer.parseInt(args[0]) != subscription) {
             throw new IllegalArgumentException("Subscription does not own LTE");
         }
         IConnectivityManager connectivity = IConnectivityManager.Stub.asInterface(
@@ -61,18 +63,18 @@ public final class ImsBearerTest {
             socket.connect(new LocalSocketAddress("volte_imsm", LocalSocketAddress.Namespace.RESERVED));
             send(socket.getOutputStream(), IMS_ENABLE, new byte[0]);
             enableModemIms(slot, false);
-            if (slot == 1) {
+            if (slot == 1 || dualSim()) {
                 // Let the normal event loop service any initial bearer request first.
                 new Handler(callbacks.getLooper()).postDelayed(() -> {
                     try {
                         ITelephony phone = ITelephony.Stub.asInterface(ServiceManager.getService("phone"));
                         if (phone != null && !phone.isImsRegistered(subscription)
-                                && phone.getCallState() == 0 && singleSlot() == slot
-                                && SystemProperties.get("gsm.network.type").endsWith(",LTE")) {
+                                && phone.getCallState() == 0 && primarySlot() == slot
+                                && hasLte(slot) && isOwner(slot, subscription)) {
                             enableModemIms(slot, true);
                         }
                     } catch (Exception e) {
-                        System.err.println("IMS retry skipped: " + e.getClass().getSimpleName());
+                        Log.w("X620IMS", "IMS retry skipped " + e.getClass().getSimpleName());
                     }
                 }, 16000);
             }
@@ -83,28 +85,51 @@ public final class ImsBearerTest {
         }
     }
 
-    private static int singleSlot() throws IOException {
+    private static boolean dualSim() {
+        return "LOADED,LOADED".equals(SystemProperties.get("gsm.sim.state"));
+    }
+
+    private static int primarySlot() throws IOException {
         String state = SystemProperties.get("gsm.sim.state");
         if ("LOADED,ABSENT".equals(state)) return 0;
         if ("ABSENT,LOADED".equals(state)) return 1;
-        throw new IOException("Waiting for exactly one loaded SIM");
+        int slot = SystemProperties.getInt("persist.radio.simswitch", 1) - 1;
+        if ("LOADED,LOADED".equals(state) && (slot == 0 || slot == 1)) return slot;
+        throw new IOException("SIM selection in progress");
+    }
+
+    private static boolean hasLte(int slot) {
+        String[] rats = SystemProperties.get("gsm.network.type").split(",", -1);
+        return slot < rats.length && rats[slot].startsWith("LTE");
+    }
+
+    private static boolean isOwner(int slot, int subscription) throws Exception {
+        ISub subs = ISub.Stub.asInterface(ServiceManager.getService("isub"));
+        return subscription >= 0 && slot == primarySlot()
+                && SystemProperties.getInt("persist.radio.simswitch", 1) == slot + 1
+                && !SystemProperties.getBoolean("ril.mal.flag", false)
+                && subs.getDefaultDataSubId() == subscription && subs.getSlotIndex(subscription) == slot;
     }
 
     private static int activeSubscription(int slot) throws Exception {
-        ISub subscriptions = ISub.Stub.asInterface(ServiceManager.getService("isub"));
-        for (int attempt = 0; attempt < 45; attempt++) {
-            SubscriptionInfo info = subscriptions.getActiveSubscriptionInfoForSimSlotIndex(
-                    slot, "android", null);
-            String[] rats = SystemProperties.get("gsm.network.type").split(",", -1);
-            if (info != null && slot == singleSlot() && slot < rats.length
-                    && rats[slot].startsWith("LTE")
-                    && SystemProperties.getInt("persist.radio.simswitch", 1) == slot + 1
-                    && subscriptions.getDefaultDataSubId() == info.getSubscriptionId()) {
-                return info.getSubscriptionId();
+        ISub subs = ISub.Stub.asInterface(ServiceManager.getService("isub"));
+        // A freshly inserted pair can have no default data subscription.
+        // Wait for the user to choose one in Settings, including the case
+        // where that tray already owns LTE and no radio switch is needed.
+        boolean selected = false;
+        while (true) {
+            int id = subs.getDefaultDataSubId();
+            if (isOwner(slot, id)) {
+                if (dualSim() && !selected) {
+                    if (subs.getDefaultVoiceSubId() != id) subs.setDefaultVoiceSubId(id);
+                    if (subs.getDefaultSmsSubId() != id) subs.setDefaultSmsSubId(id);
+                    selected = true;
+                    Log.i("X620IMS", "Default voice and SMS follow tray " + (slot + 1));
+                }
+                if (hasLte(slot)) return id;
             }
-            Thread.sleep(1000);
+            Thread.sleep(2000);
         }
-        throw new IOException("No active LTE subscription for the inserted SIM");
     }
 
     // EUI only forwards dedicated bearer events to MAL while the legacy
@@ -124,6 +149,7 @@ public final class ImsBearerTest {
             IConnectivityManager connectivity, HandlerThread callbacks, int subscription)
             throws Exception {
         NetworkRequest request = null;
+        String interfaceName = "";
         try {
             BearerState available = new BearerState();
             Handler handler = new Handler(callbacks.getLooper(),
@@ -138,6 +164,22 @@ public final class ImsBearerTest {
                 input.readFully(payload);
                 if (event == IMS_PUBLIC_IDENTITY) {
                     System.out.println("IMS stack received a public identity");
+                }
+                // MAL waits for this response before completing EIMS=0.
+                // Release our network first and leave emergency PDNs alone.
+                if (event == IMS_RELEASE_REQUEST && size == 4 && payload[3] == 0) {
+                    if (request != null) {
+                        connectivity.releaseNetworkRequest(request);
+                        request = null;
+                        available.update(null);
+                    }
+                    ByteBuffer ack = ByteBuffer.allocate(20);
+                    ack.put(payload[0]).position(4);
+                    ack.put(interfaceName.getBytes(StandardCharsets.US_ASCII));
+                    send(output, IMS_RELEASE_RESPONSE, ack.array());
+                    interfaceName = "";
+                    Log.i("X620IMS", "Released IMS bearer");
+                    continue;
                 }
                 // The four-byte event contains a transaction ID and a handover flag.
                 if (event != IMS_BEARER_REQUEST || size != 4 || payload[2] != 0) {
@@ -154,7 +196,8 @@ public final class ImsBearerTest {
                             ConnectivityManager.TYPE_NONE, "android");
                 }
                 Bearer bearer = available.await();
-                waitForGlobalAddress(bearer.interfaceName);
+                interfaceName = bearer.interfaceName;
+                waitForGlobalAddress(interfaceName);
                 ByteBuffer response = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
                 response.put(payload[0]).position(4);
                 response.putInt(bearer.network.getNetId()).put(
@@ -204,7 +247,7 @@ public final class ImsBearerTest {
     private static void enableModemIms(int slot, boolean retry) throws Exception {
         // ESIMMAP assigns the LTE protocol to the inserted physical SIM.
         // ATCI1 follows that protocol even when the SIM is in tray 2.
-        if (slot != singleSlot() || SystemProperties.getInt("persist.radio.simswitch", 1) != slot + 1) {
+        if (slot != primarySlot() || SystemProperties.getInt("persist.radio.simswitch", 1) != slot + 1) {
             throw new IOException("LTE owner changed");
         }
         try (FileOutputStream at = new FileOutputStream("/dev/radio/atci1")) {

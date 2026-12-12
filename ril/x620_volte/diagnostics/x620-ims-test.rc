@@ -8,6 +8,8 @@ on property:ro.debuggable=1 && property:init.svc.ril-daemon-mtk=running
 
 # The EUI radio uses ril.mal to close and reopen MAL around ESIMMAP.
 on property:ro.debuggable=1 && property:ril.mal=0
+    stop x620-radio-events
+    setprop debug.x620.ims_voice 0
     stop x620-ims-bearer
     stop volte_imcb
     stop volte_ua
@@ -21,7 +23,7 @@ on property:ro.debuggable=1 && property:ril.mal=1
     start volte_ua
     start volte_imcb
 
-on property:gsm.sim.state=*
+on property:ro.debuggable=1 && property:gsm.sim.state=*
     stop x620-ims-bearer
     stop x620-radio-events
     setprop debug.x620.ims_voice 0
@@ -36,6 +38,17 @@ on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim
     start x620-radio-events
     start x620-ims-bearer
 
+on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,LOADED
+    setprop debug.x620.ims_voice 1
+    start x620-radio-events
+    start x620-ims-bearer
+
+# A capability switch can finish without another SIM-state notification.
+on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:ril.mal=1 && property:gsm.sim.state=LOADED,LOADED
+    setprop debug.x620.ims_voice 1
+    start x620-radio-events
+    start x620-ims-bearer
+
 service x620-radio-events /system/bin/app_process /system/bin --nice-name=x620-radio-events ImsBearerTest --radio-events
     setenv CLASSPATH /system/framework/x620-ims-test.jar
     class late_start
@@ -44,7 +57,7 @@ service x620-radio-events /system/bin/app_process /system/bin --nice-name=x620-r
     disabled
     oneshot
 
-service x620-ims-bearer /system/bin/app_process /system/bin --nice-name=x620-ims-bearer ImsBearerTest --single
+service x620-ims-bearer /system/bin/app_process /system/bin --nice-name=x620-ims-bearer ImsBearerTest --primary
     setenv CLASSPATH /system/framework/x620-ims-test.jar
     class late_start
     user system

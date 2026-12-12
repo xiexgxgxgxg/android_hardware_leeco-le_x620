@@ -40,7 +40,7 @@
 
 #include "ims_voice.h"
 #include "ims_sms.h"
-#include "single_sim.h"
+#include "sim_selection.h"
 #include <android/api-level.h>
 
 using AospRilEnv = struct RIL_Env;
@@ -263,8 +263,9 @@ thread_local int g_poll_slot = -1;
 bool ims_voice_enabled(int slot) {
     char state[PROPERTY_VALUE_MAX] = {};
     property_get("gsm.sim.state", state, "");
-    return slot >= 0 && slot < SIM_COUNT && slot == x620::single_slot(state) &&
-           property_get_int32("persist.radio.simswitch", 1) == slot + 1 &&
+    const int owner = property_get_int32("persist.radio.simswitch", 1);
+    return slot >= 0 && slot < SIM_COUNT && slot == x620::primary_slot(state, owner) &&
+           !property_get_bool("ril.mal.flag", false) &&
            property_get_bool("ro.debuggable", false) &&
            property_get_bool("debug.x620.ims_voice", false);
 }
@@ -408,6 +409,18 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
             token->request_token = t;
             vendor_token = token.get();
             g_data_call_tokens.emplace(vendor_token, std::move(token));
+        }
+    }
+    if (request == RIL_REQUEST_ALLOW_DATA && data && datalen == sizeof(int) &&
+        *static_cast<const int*>(data) == 0) {
+        // After ESIMMAP the secondary protocol is GSM only. EUI implements
+        // detach with a modem-wide CGATT=0 loop, tearing down the new primary.
+        // Android may still send this stale detach while the SIMs reload.
+        const int owner = property_get_int32("persist.radio.simswitch", 0);
+        if ((owner == 1 || owner == 2) && socket_id != owner - 1) {
+            RLOGI("Secondary slot %d has no data capability to detach", socket_id);
+            RIL_onRequestComplete(t, RIL_E_SUCCESS, nullptr, 0);
+            return;
         }
     }
     if (request == RIL_REQUEST_DIAL && data != nullptr && datalen == sizeof(RIL_Dial)) {
@@ -660,6 +673,26 @@ void* load_vendor_ril() {
 }  // namespace
 
 extern "C" {
+
+int at_send_command(const char* command, MtkAtResponse** response, void* channel) {
+    static const auto send = reinterpret_cast<decltype(&at_send_command)>(
+            dlsym(g_vendor_handle, "at_send_command"));
+    if (!send) return -1;
+    int result = send(command, response, channel);
+    // EUI force-dispatches radio power on the same channel as SIM reads.
+    // It reports success to Android even if the channel rejected EFUN
+    // before writing it. Only retry those two pre-write contention errors.
+    if ((result == -5 || result == -3) && command && x620::radio_power_command(command)) {
+        int retries = 0;
+        do {
+            usleep(50000);
+            result = send(command, response, channel);
+            ++retries;
+        } while ((result == -5 || result == -3) && retries < 30);
+        RLOGI("Radio power channel retries=%d result=%d", retries, result);
+    }
+    return result;
+}
 
 int at_send_command_multiline(const char* command, const char* prefix,
                               MtkAtResponse** response, void* channel) {
@@ -1037,8 +1070,23 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
         on_incoming_voice(data, datalen, socket_id);
         return;
     }
+    // EUI keeps a separate cached 3G/LTE socket for QCI 1 notifications.
+    // Forward its primary-slot update even though Android uses HIDL.
+    constexpr int kMtkPrimarySlot = 3075;
+    if (unsolResponse == kMtkPrimarySlot && g_legacy_unsol && data && datalen == sizeof(int)) {
+        g_legacy_unsol(unsolResponse, data, datalen, socket_id);
+        return;
+    }
     // Dedicated bearer activation, modification and release belong to MAL.
     if (unsolResponse >= 3034 && unsolResponse <= 3036 && g_legacy_unsol) {
+        // Some modem switch paths omit the EUI notification. Synchronize
+        // the cache with the confirmed owner before delivering its event.
+        static const auto cached_slot = reinterpret_cast<int (*)()>(
+                dlsym(g_legacy_socket_ril, "RIL_get3GSimInfo"));
+        if (cached_slot && slot == property_get_int32("persist.radio.simswitch", 1) - 1 &&
+            cached_slot() != slot) {
+            g_legacy_unsol(kMtkPrimarySlot, &slot, sizeof(slot), socket_id);
+        }
         RLOGI("Forwarding dedicated bearer event %d (%zu bytes)", unsolResponse, datalen);
         g_legacy_unsol(unsolResponse, data, datalen, socket_id);
         return;
