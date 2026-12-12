@@ -49,5 +49,18 @@ ringing. The dialer still controls answer, decline and hangup.
 
 Verify with another phone in each direction. Check caller ID, ringing,
 answer, two-way audio, local and remote release, then make a second call.
-SMS uses the existing messaging path. A working service-number call does
-not confirm those tests.
+When the modem reports a single incoming mode 20 call as waiting, the
+shim presents it as ringing so the dialer can answer it. A second call
+during a conversation keeps its waiting state. For LTE-only service,
+the shim reports voice service when both LTE and IMS voice are registered.
+
+## SMS
+
+On slot 1 with the IMS voice experiment enabled and registered, the shim
+passes the SMSC and TPDU from an Android 3GPP IMS request to the EUI
+send routine. The modem selects the bearer. Incoming text and status
+report lengths are measured in hex digits, including the SMSC field.
+
+After reboot, Android acknowledged an incoming message to the modem.
+Check delivery in the messaging app and send a new plain SMS in each
+direction. A modem acknowledgement alone does not verify app delivery.

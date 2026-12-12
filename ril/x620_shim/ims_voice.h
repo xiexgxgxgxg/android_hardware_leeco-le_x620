@@ -29,7 +29,8 @@ inline bool incoming_voice(const char* const* fields, size_t bytes, int& id, int
 
 // MTK excludes mode 20 calls from the CS list. Translate only voice and
 // preserve index, direction, state, multiparty flag and number presentation.
-inline void normalize_ims_voice(char* line, bool full_voice, std::string_view test_number) {
+inline void normalize_ims_voice(char* line, bool full_voice, std::string_view test_number,
+                                bool only_call = false) {
     if (!line) return;
     std::string_view row(line);
     if (row.substr(0, 6) != "+CLCC:") return;
@@ -65,6 +66,8 @@ inline void normalize_ims_voice(char* line, bool full_voice, std::string_view te
     } else if (!full_voice) {
         return;
     }
+    // Without a foreground or held call, MTK state 5 needs ATA, not CHLD=2.
+    if (only_call && full_voice && row[1] == '1' && row[3] == '5') mode[-2] = '4';
     memmove(mode, mode + 1, strlen(mode + 1) + 1);
 }
 }  // namespace x620

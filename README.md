@@ -14,7 +14,7 @@ Use the matching 32-bit `/system/lib/libmdfx.so` from the same EUI image (SHA-25
 
 In the single-SIM test with China Telecom in slot 1, the EUI RIL discarded mode 20 calls from the Android call list. The shim now preserves the modem's index and call state for the configured diagnostic number. The legacy RIL also needs an active framework socket reader to deliver dedicated bearer updates to MAL. Without those updates the media controller timed out after six seconds. The [diagnostic client](ril/x620_volte/diagnostics/) provides this reader and keeps the IMS network open.
 
-After reboot the dialer reached ACTIVE on 10000 and stayed connected for 14 seconds until local hangup. Incoming calls, general outgoing calls and simultaneous IMS on two SIMs remain unverified. The modem assigned LTE capability to one SIM at a time in the dual-SIM experiments.
+After reboot the dialer reached ACTIVE on 10000 and stayed connected for 14 seconds until local hangup. A separate phone-to-phone test confirmed outgoing calls. After the latest shim update, 10000 stayed connected until local hangup and Android acknowledged an incoming SMS to the modem. Answering an incoming call, remote hangup, two-way SMS delivery and simultaneous IMS on two SIMs still need verification. The modem assigned LTE capability to one SIM at a time in the dual-SIM experiments.
 
 ## X620 audio routing
 

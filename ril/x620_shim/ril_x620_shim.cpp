@@ -39,6 +39,7 @@
 #include <telephony/ril.h>
 
 #include "ims_voice.h"
+#include "ims_sms.h"
 
 using AospRilEnv = struct RIL_Env;
 
@@ -157,6 +158,7 @@ MtkRilEnv g_mtk_env = {};
 MtkRilEnv g_mtk_sap_env = {};
 
 std::array<std::atomic<bool>, SIM_COUNT> g_ims_voice_registered{};
+std::array<std::atomic<int>, SIM_COUNT> g_lte_registration{};
 std::mutex g_token_mutex;
 std::unordered_map<RIL_Token, PendingTokenInfo> g_token_info;
 std::unordered_map<RIL_Token, InternalTokenInfo> g_internal_tokens;
@@ -405,6 +407,20 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
     if (request == RIL_REQUEST_DIAL && data != nullptr && datalen == sizeof(RIL_Dial)) {
         prepare_ims_voice_dial(*static_cast<const RIL_Dial*>(data), socket_id);
     }
+    // EUI selects the bearer in the modem (EIMSSMS). Unwrap Android's
+    // 3GPP envelope but keep the original token and send result for libril.
+    if (request == RIL_REQUEST_IMS_SEND_SMS && ims_voice_enabled(socket_id) &&
+        g_ims_voice_registered[socket_id].load()) {
+        auto* sms = static_cast<RIL_IMS_SMS_Message*>(data);
+        if (!x620::unwrap_sms(sms, datalen, RADIO_TECH_3GPP)) {
+            RIL_onRequestComplete(t, RIL_E_INVALID_ARGUMENTS, nullptr, 0);
+            return;
+        }
+        request = RIL_REQUEST_SEND_SMS;
+        data = sms->message.gsmMessage;
+        datalen = 2 * sizeof(char*);
+        RLOGI("Submitting 3GPP SMS through EUI on socket %d", socket_id);
+    }
     const int previous_poll = g_poll_slot;
     g_poll_slot = request == RIL_REQUEST_GET_CURRENT_CALLS ? static_cast<int>(socket_id) : -1;
     g_vendor_funcs->onRequest(request, data, datalen, vendor_token, socket_id);
@@ -630,7 +646,8 @@ int at_send_command_multiline(const char* command, const char* prefix,
         const bool full_voice = ims_voice_enabled(g_poll_slot);
         if (full_voice || property_get("debug.x620.ims_test_number", number, "") > 0) {
             for (auto* node = (*response)->intermediates; node; node = node->next) {
-                x620::normalize_ims_voice(node->line, full_voice, number);
+                x620::normalize_ims_voice(node->line, full_voice, number,
+                                           node == (*response)->intermediates && !node->next);
             }
         }
     }
@@ -814,14 +831,41 @@ void RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t resp
         return;
     }
 
+    const int slot = socket_id;
+    if (request == RIL_REQUEST_DATA_REGISTRATION_STATE && slot >= 0 && slot < SIM_COUNT) {
+        int state = 0;
+        if (e == RIL_E_SUCCESS && response && responselen >= 4 * sizeof(char*)) {
+            const auto* fields = static_cast<const char* const*>(response);
+            if (fields[0] && fields[3] && strcmp(fields[3], "14") == 0) {
+                if (strcmp(fields[0], "1") == 0) state = 1;
+                if (strcmp(fields[0], "5") == 0) state = 5;
+            }
+        }
+        if (g_lte_registration[slot].exchange(state) != state &&
+            ims_voice_enabled(slot) && g_ims_voice_registered[slot].load()) {
+            RIL_onUnsolicitedResponseSocket(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED,
+                                             nullptr, 0, socket_id);
+        }
+    }
+
     if (request == RIL_REQUEST_VOICE_REGISTRATION_STATE && e == RIL_E_SUCCESS &&
         response != nullptr) {
         const size_t count = responselen / sizeof(char*);
-        if (count > 0 && count < 15) {
+        if (count > 0 && count <= 15) {
             const char* padded[15] = {};
             const auto* src = reinterpret_cast<const char* const*>(response);
             for (size_t i = 0; i < count; ++i) {
                 padded[i] = src[i];
+            }
+            // Android routes these calls through GsmCdmaPhone. Report LTE voice
+            // service only while the modem confirms both LTE and IMS voice.
+            if (ims_voice_enabled(slot) && g_ims_voice_registered[slot].load()) {
+                const int lte = g_lte_registration[slot].load();
+                if (lte && (!padded[0] || (strcmp(padded[0], "1") && strcmp(padded[0], "5")))) {
+                    padded[0] = lte == 5 ? "5" : "1";
+                    padded[3] = "14";
+                    padded[13] = "0";
+                }
             }
             next_fn(t, e, const_cast<char**>(padded), sizeof(padded));
             return;
@@ -959,6 +1003,7 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
          unsolResponse == RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED) &&
         slot >= 0 && slot < SIM_COUNT) {
         g_ims_voice_registered[slot].store(false);
+        g_lte_registration[slot].store(0);
     }
     if (unsolResponse == kMtkIncomingCall) {
         on_incoming_voice(data, datalen, socket_id);
@@ -980,6 +1025,16 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
             RLOGE("Failed to resolve RIL_onUnsolicitedResponse: %s", dlerror());
             return;
         }
+    }
+    if (unsolResponse == RIL_UNSOL_RESPONSE_NEW_SMS ||
+        unsolResponse == RIL_UNSOL_RESPONSE_NEW_SMS_STATUS_REPORT) {
+        const size_t length = x620::sms_hex_length(static_cast<const char*>(data), datalen);
+        if (!length) {
+            RLOGE("Invalid incoming SMS framing on socket %d", slot);
+            return;
+        }
+        fn(unsolResponse, data, length, socket_id);
+        return;
     }
     if (unsolResponse == RIL_UNSOL_SIGNAL_STRENGTH) {
         RIL_SignalStrength_v10 ss = {};
@@ -1044,8 +1099,13 @@ void IMS_RIL_onUnsolicitedResponse(int unsolResponse, const void* data,
         datalen == 3 * sizeof(int) && slot >= 0 && slot < SIM_COUNT) {
         const auto* registration = static_cast<const int*>(data);
         if (registration[2] == slot) {
-            g_ims_voice_registered[slot].store(
-                    registration[0] == 1 && (registration[1] & kMtkImsVoiceOverLte) != 0);
+            const bool registered = registration[0] == 1 &&
+                                    (registration[1] & kMtkImsVoiceOverLte) != 0;
+            if (g_ims_voice_registered[slot].exchange(registered) != registered &&
+                ims_voice_enabled(slot)) {
+                RIL_onUnsolicitedResponseSocket(RIL_UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED,
+                                                 nullptr, 0, socket_id);
+            }
         }
     }
     if (unsolResponse == kMtkIncomingCall) {

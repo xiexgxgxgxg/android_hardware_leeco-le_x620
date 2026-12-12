@@ -34,6 +34,9 @@ int main() {
                              "+CLCC: 1,1,4,20,0,\"partial", "+CLCC: 1,1,6,20,0"}) {
         check(line, line);
     }
+    char waiting[] = "+CLCC: 1,1,5,20,0,\"12345678\",129";
+    x620::normalize_ims_voice(waiting, true, "", true);
+    assert(!strcmp(waiting, "+CLCC: 1,1,4,0,0,\"12345678\",129"));
     const char* fields[] = {"2", "", "129", "20", "42", nullptr};
     int id, seq;
     assert(x620::incoming_voice(fields, sizeof(fields), id, seq) && id == 2 && seq == 42);
