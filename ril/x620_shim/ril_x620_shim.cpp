@@ -40,6 +40,8 @@
 
 #include "ims_voice.h"
 #include "ims_sms.h"
+#include "single_sim.h"
+#include <android/api-level.h>
 
 using AospRilEnv = struct RIL_Env;
 
@@ -259,7 +261,11 @@ struct MtkAtResponse {
 thread_local int g_poll_slot = -1;
 
 bool ims_voice_enabled(int slot) {
-    return slot == 0 && property_get_bool("ro.debuggable", false) &&
+    char state[PROPERTY_VALUE_MAX] = {};
+    property_get("gsm.sim.state", state, "");
+    return slot >= 0 && slot < SIM_COUNT && slot == x620::single_slot(state) &&
+           property_get_int32("persist.radio.simswitch", 1) == slot + 1 &&
+           property_get_bool("ro.debuggable", false) &&
            property_get_bool("debug.x620.ims_voice", false);
 }
 
@@ -421,10 +427,32 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
         datalen = 2 * sizeof(char*);
         RLOGI("Submitting 3GPP SMS through EUI on socket %d", socket_id);
     }
+    RIL_RadioCapability capability = {};
+    using SetSdk = void (*)(int);
+    static const auto set_sdk = []() -> SetSdk {
+        void* lib = dlopen("libdl_android.so", RTLD_NOW);
+        return lib ? reinterpret_cast<SetSdk>(dlsym(lib, "android_set_application_target_sdk_version"))
+                   : nullptr;
+    }();
+    int previous_sdk = -1;
+    if (request == RIL_REQUEST_SET_RADIO_CAPABILITY && data && datalen == sizeof(capability)) {
+        capability = *static_cast<const RIL_RadioCapability*>(data);
+        capability.rat = x620::vendor_family(capability.rat);
+        data = &capability;
+        RLOGI("Radio capability on slot %d phase %d RAF %d", socket_id, capability.phase,
+              capability.rat);
+        // EUI probes exited AT readers with pthread_kill(thread, 0) in
+        // doSimSwitchWithoutMdReset. Bionic must return ESRCH during APPLY.
+        if (capability.phase == RC_PHASE_APPLY && set_sdk) {
+            previous_sdk = android_get_application_target_sdk_version();
+            set_sdk(25);
+        }
+    }
     const int previous_poll = g_poll_slot;
     g_poll_slot = request == RIL_REQUEST_GET_CURRENT_CALLS ? static_cast<int>(socket_id) : -1;
     g_vendor_funcs->onRequest(request, data, datalen, vendor_token, socket_id);
     g_poll_slot = previous_poll;
+    if (previous_sdk >= 0) set_sdk(previous_sdk);
 }
 
 bool repack_signal_strength(const void* data, size_t datalen, RIL_SignalStrength_v10* out) {

@@ -21,3 +21,13 @@ After reboot the dialer reached ACTIVE on 10000 and stayed connected for 14 seco
 The 32-bit vendor audio adapter loads the original EUI module from the system partition. It accounts for the missing microphone enumeration callback and uses the legacy stream routing interface. On the test phone the speech driver selected the earpiece before voice started, followed both speakerphone toggles and returned to media playback after hangup.
 
 Thanks to **graineeg** for maintaining the LineageOS 14.1 HAL tree, to **LeEco and MediaTek** for the hardware interfaces, and to **Verevka, DeckerSU, AdrianoMartins, divis1969, xen0n and SamarV-121**, credited by the original device project. The **Android Open Source Project, CyanogenMod and LineageOS contributors** provided the platform foundation. [Upstream hardware tree](https://github.com/graineeg/android_hardware_leeco-le_x620/tree/cm-14.1) · [Original device credits](https://github.com/graineeg/android_device_leeco-le_x620/tree/cm-14.1)
+
+## X620 single-SIM capability switching
+
+With one China Telecom SIM in tray 2 the modem switched the LTE capability
+from tray 1 to tray 2. On the updated debug build, a reboot with tray 2
+populated selected it for voice, data and SMS. The cellular interface
+passed a network probe and an IMS call to 10000 stayed active until local
+hangup. The [single-SIM test](ril/x620_volte/diagnostics/) uses the existing
+EUI services and the device RIL shim. Verify the reverse tray change,
+incoming calls and two-way SMS on hardware. Dual-SIM selection is pending.

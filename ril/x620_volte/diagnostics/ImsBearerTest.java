@@ -20,6 +20,7 @@ import android.os.SystemProperties;
 import android.telephony.SubscriptionInfo;
 
 import com.android.internal.telephony.ISub;
+import com.android.internal.telephony.ITelephony;
 
 import java.io.DataInputStream;
 import java.io.FileOutputStream;
@@ -43,12 +44,15 @@ public final class ImsBearerTest {
         if (args.length != 1 || !SystemProperties.getBoolean("ro.debuggable", false)) {
             throw new IllegalArgumentException("Expected the LTE subscription ID on a debug build");
         }
+        int slot = singleSlot();
         if ("--radio-events".equals(args[0])) {
-            drainRadioEvents();
+            drainRadioEvents(slot);
             return;
         }
-        int subscription = "--slot1".equals(args[0])
-                ? firstSubscription() : Integer.parseInt(args[0]);
+        int subscription = activeSubscription(slot);
+        if (!"--single".equals(args[0]) && Integer.parseInt(args[0]) != subscription) {
+            throw new IllegalArgumentException("Subscription does not own LTE");
+        }
         IConnectivityManager connectivity = IConnectivityManager.Stub.asInterface(
                 ServiceManager.getService("connectivity"));
         HandlerThread callbacks = new HandlerThread("ImsBearerCallbacks");
@@ -56,7 +60,22 @@ public final class ImsBearerTest {
         try (LocalSocket socket = new LocalSocket()) {
             socket.connect(new LocalSocketAddress("volte_imsm", LocalSocketAddress.Namespace.RESERVED));
             send(socket.getOutputStream(), IMS_ENABLE, new byte[0]);
-            enableModemIms();
+            enableModemIms(slot, false);
+            if (slot == 1) {
+                // Let the normal event loop service any initial bearer request first.
+                new Handler(callbacks.getLooper()).postDelayed(() -> {
+                    try {
+                        ITelephony phone = ITelephony.Stub.asInterface(ServiceManager.getService("phone"));
+                        if (phone != null && !phone.isImsRegistered(subscription)
+                                && phone.getCallState() == 0 && singleSlot() == slot
+                                && SystemProperties.get("gsm.network.type").endsWith(",LTE")) {
+                            enableModemIms(slot, true);
+                        }
+                    } catch (Exception e) {
+                        System.err.println("IMS retry skipped: " + e.getClass().getSimpleName());
+                    }
+                }, 16000);
+            }
             handleEvents(new DataInputStream(socket.getInputStream()), socket.getOutputStream(),
                     connectivity, callbacks, subscription);
         } finally {
@@ -64,25 +83,36 @@ public final class ImsBearerTest {
         }
     }
 
-    private static int firstSubscription() throws Exception {
+    private static int singleSlot() throws IOException {
+        String state = SystemProperties.get("gsm.sim.state");
+        if ("LOADED,ABSENT".equals(state)) return 0;
+        if ("ABSENT,LOADED".equals(state)) return 1;
+        throw new IOException("Waiting for exactly one loaded SIM");
+    }
+
+    private static int activeSubscription(int slot) throws Exception {
         ISub subscriptions = ISub.Stub.asInterface(ServiceManager.getService("isub"));
         for (int attempt = 0; attempt < 45; attempt++) {
             SubscriptionInfo info = subscriptions.getActiveSubscriptionInfoForSimSlotIndex(
-                    0, "android", null);
-            if (info != null && SystemProperties.get("gsm.network.type").startsWith("LTE")) {
+                    slot, "android", null);
+            String[] rats = SystemProperties.get("gsm.network.type").split(",", -1);
+            if (info != null && slot == singleSlot() && slot < rats.length
+                    && rats[slot].startsWith("LTE")
+                    && SystemProperties.getInt("persist.radio.simswitch", 1) == slot + 1
+                    && subscriptions.getDefaultDataSubId() == info.getSubscriptionId()) {
                 return info.getSubscriptionId();
             }
             Thread.sleep(1000);
         }
-        throw new IOException("No active LTE subscription in slot 1");
+        throw new IOException("No active LTE subscription for the inserted SIM");
     }
 
     // EUI only forwards dedicated bearer events to MAL while the legacy
     // framework socket has a reader. Android 11 handles requests through HIDL.
     // Run as radio, drain only, never submit requests or log the payload.
-    private static void drainRadioEvents() throws IOException {
+    private static void drainRadioEvents(int slot) throws IOException {
         try (LocalSocket socket = new LocalSocket()) {
-            socket.connect(new LocalSocketAddress("rild", LocalSocketAddress.Namespace.RESERVED));
+            socket.connect(new LocalSocketAddress(slot == 0 ? "rild" : "rild2", LocalSocketAddress.Namespace.RESERVED));
             byte[] buffer = new byte[4096];
             while (socket.getInputStream().read(buffer) != -1) {
                 // The RIL sends a separate copy directly to MAL.
@@ -171,12 +201,22 @@ public final class ImsBearerTest {
         throw new IOException("IMS bearer has no global IPv6 address");
     }
 
-    private static void enableModemIms() throws Exception {
+    private static void enableModemIms(int slot, boolean retry) throws Exception {
+        // ESIMMAP assigns the LTE protocol to the inserted physical SIM.
+        // ATCI1 follows that protocol even when the SIM is in tray 2.
+        if (slot != singleSlot() || SystemProperties.getInt("persist.radio.simswitch", 1) != slot + 1) {
+            throw new IOException("LTE owner changed");
+        }
         try (FileOutputStream at = new FileOutputStream("/dev/radio/atci1")) {
+            // After ESIMMAP the modem can miss the first IMS enable indication.
+            if (retry) {
+                at.write("AT+EIMS=0\r".getBytes(StandardCharsets.US_ASCII));
+                Thread.sleep(2000);
+            }
             for (String command : new String[] {"AT+EIMS=1", "AT+EVADSREP=1",
                     "AT+EIMSVOLTE=1", "AT+EIMSVOICE=1", "AT+CIREG=2"}) {
                 at.write((command + "\r").getBytes(StandardCharsets.US_ASCII));
-                Thread.sleep(500);
+                Thread.sleep(700);
             }
         }
     }
