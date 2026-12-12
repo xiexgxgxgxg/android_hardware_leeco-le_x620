@@ -1,0 +1,11 @@
+LOCAL_PATH := $(call my-dir)
+include $(CLEAR_VARS)
+LOCAL_MODULE := sensors.mt6797
+LOCAL_MODULE_RELATIVE_PATH := hw
+LOCAL_MULTILIB := 64
+LOCAL_PROPRIETARY_MODULE := true
+LOCAL_SRC_FILES := sensors.cpp
+LOCAL_HEADER_LIBRARIES := libhardware_headers
+LOCAL_SHARED_LIBRARIES := libdl liblog
+LOCAL_CPPFLAGS := -Wall -Werror
+include $(BUILD_SHARED_LIBRARY)
