@@ -7,7 +7,7 @@ on property:ro.debuggable=1 && property:init.svc.ril-daemon-mtk=running
     start volte_imcb
 
 on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,ABSENT
-    setprop debug.x620.ims_test_number 10000
+    setprop debug.x620.ims_voice 1
     start x620-radio-events
     start x620-ims-bearer
 

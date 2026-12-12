@@ -14,8 +14,8 @@ the JAR to the phone and run it with app_process from the root shell.
 
 When the carrier registers IMS, the client reports that the stack received a
 public identity. Keep the client running while placing an outgoing call with
-the phone dialer. The RIL test path requires the explicit test number in
-debug.x620.ims_test_number. Stopping the client releases the IMS network
+the phone dialer. For an isolated outgoing test set `debug.x620.ims_voice` to 0
+and specify one number in `debug.x620.ims_test_number`. Stopping the client releases the IMS network
 request.
 
 ## Repeating the slot 1 call test
@@ -29,7 +29,7 @@ On the experimental debug image, install the dex JAR as
 `/system/framework/x620-ims-test.jar` and the optional init file as
 `/system/etc/init/x620-ims-test.rc`. This assumes the EUI MAL and VoLTE
 service definitions are installed. With only slot 1 loaded, init starts both
-clients after boot and selects 10000 as the diagnostic number. The bearer
+clients after boot and sets `debug.x620.ims_voice=1`. The bearer
 client resolves the current subscription ID from slot 1. Nothing dials
 automatically. Remove the optional init file and reboot to disable this setup.
 
@@ -37,3 +37,17 @@ Check for a real ACTIVE call in Telecom, successful QCI 1 filter matching,
 modem speech activation, and local hangup after more than six seconds.
 Check the dialer's speaker button against the speech driver's output device
 during the call. Device 1 is the receiver and device 2 is the loudspeaker.
+
+
+## Ordinary voice calls
+
+The slot 1 experiment routes 10000 and numeric destinations of 7 to 15
+digits, optionally prefixed by +, over registered IMS. Short codes and
+MMI strings stay on the existing path. Emergency calling is unverified.
+The RIL shim handles the modem's incoming voice indication by allowing
+ringing. The dialer still controls answer, decline and hangup.
+
+Verify with another phone in each direction. Check caller ID, ringing,
+answer, two-way audio, local and remote release, then make a second call.
+SMS uses the existing messaging path. A working service-number call does
+not confirm those tests.

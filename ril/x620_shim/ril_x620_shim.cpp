@@ -38,6 +38,8 @@
 #include <log/log.h>
 #include <telephony/ril.h>
 
+#include "ims_voice.h"
+
 using AospRilEnv = struct RIL_Env;
 
 extern "C" {
@@ -56,6 +58,9 @@ constexpr int kMtkChannelsPerSlot = 6;
 constexpr int kBootupRetryMax = 40;
 constexpr long kBootupRetryUs = 250000;
 constexpr size_t kMtkDataCallStride = 4176;
+constexpr int kMtkSetCallIndication = 2086;
+constexpr int kMtkIncomingCall = 3042;
+constexpr int kMtkImsCallInfo = 3049;
 constexpr int kMtkImsRegistrationInfo = 3033;
 constexpr int kMtkImsVoiceOverLte = 1;
 constexpr int kMtkImsDialSource = 1;
@@ -251,43 +256,58 @@ struct MtkAtResponse {
 
 thread_local int g_poll_slot = -1;
 
-// EUI's CS parser discards CLCC modes >= 20. Expose the test call as
-// voice on the Android poll path, retaining the modem's index and state.
-void normalize_ims_voice(char* line, std::string_view number) {
-    if (!line || number.empty()) return;
-    std::string_view row(line);
-    if (row.substr(0, 6) != "+CLCC:") return;
-    const auto index_end = row.find(',', 6);
-    if (index_end == row.npos) return;
-    row.remove_prefix(index_end);
-    if (row.size() < 13 || row.substr(0, 3) != ",0," || row[3] < '0' || row[3] > '3' ||
-        row.substr(4, 4) != ",20," || (row[8] != '0' && row[8] != '1') ||
-        row.substr(9, 2) != ",\"") return;
-    row.remove_prefix(11);
-    const auto end = row.find('"');
-    if (end == row.npos || row.substr(0, end).substr(0, row.find(';')) != number) return;
-    const auto params = row.find(';');
-    if (params < end) {
-        memmove(line + index_end + 11 + params, row.data() + end, row.size() - end + 1);
-    }
-    char* mode = line + index_end + 5;
-    memmove(mode, mode + 1, strlen(mode + 1) + 1);
+bool ims_voice_enabled(int slot) {
+    return slot == 0 && property_get_bool("ro.debuggable", false) &&
+           property_get_bool("debug.x620.ims_voice", false);
 }
 
-void prepare_ims_test_dial(const RIL_Dial& dial, RIL_SOCKET_ID socket_id) {
+// Vendor request 2086 permits ringing. Only the Android dialer issues ANSWER.
+// Keep the MTK request origin field (offset 36) zero for this local request.
+struct RingPermission {
+    const int* command = &kMtkSetCallIndication;
+    int reserved[8] = {};
+    int args[3] = {};
+    RIL_SOCKET_ID socket;
+};
+
+void permit_ringing(void* param) {
+    auto* job = static_cast<RingPermission*>(param);
+    if (!ims_voice_enabled(job->socket) || !g_ims_voice_registered[job->socket].load()) {
+        delete job;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_token_mutex);
+        g_token_info[job] = {kMtkSetCallIndication, job->socket, 0};
+    }
+    g_vendor_funcs->onRequest(kMtkSetCallIndication, job->args, sizeof(job->args), job, job->socket);
+}
+
+void on_incoming_voice(const void* data, size_t size, RIL_SOCKET_ID socket_id) {
+    if (!ims_voice_enabled(socket_id) || !g_ims_voice_registered[socket_id].load() ||
+        !g_vendor_funcs || !g_aosp_env) return;
+    auto job = std::make_unique<RingPermission>();
+    if (!x620::incoming_voice(static_cast<const char* const*>(data), size,
+                              job->args[1], job->args[2])) return;
+    job->socket = socket_id;
+    // Never wait for an AT response on the unsolicited reader thread.
+    schedule_timed_callback(permit_ringing, job.release(), 0);
+}
+
+void prepare_ims_voice_dial(const RIL_Dial& dial, RIL_SOCKET_ID socket_id) {
     const int slot = socket_id;
     if (slot < 0 || slot >= SIM_COUNT || !g_ims_voice_registered[slot].load() ||
         dial.address == nullptr) {
         return;
     }
 
-    // Reserve this path for the configured diagnostic number until the
-    // Android IMS service can classify and route calls itself.
-    char test_number[PROPERTY_VALUE_MAX] = {};
-    if (!property_get_bool("ro.debuggable", false) ||
-        property_get("debug.x620.ims_test_number", test_number, "") == 0 ||
-        strcmp(dial.address, test_number) != 0) {
-        return;
+    if (!property_get_bool("ro.debuggable", false)) return;
+    if (ims_voice_enabled(slot)) {
+        if (!x620::ordinary_number(dial.address)) return;
+    } else {
+        char number[PROPERTY_VALUE_MAX] = {};
+        if (!property_get("debug.x620.ims_test_number", number, "") ||
+            strcmp(dial.address, number) != 0) return;
     }
 
     auto* dial_source = static_cast<int*>(dlsym(g_vendor_handle, "dial_source"));
@@ -304,7 +324,7 @@ void prepare_ims_test_dial(const RIL_Dial& dial, RIL_SOCKET_ID socket_id) {
     *dispatch = 1;
     *active_slot = socket_id;
     *state = kMtkImsDialPending;
-    RLOGI("Routing the registered IMS test call on socket %d", slot);
+    RLOGI("Routing the registered IMS voice call on socket %d", slot);
 }
 
 void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
@@ -383,7 +403,7 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
         }
     }
     if (request == RIL_REQUEST_DIAL && data != nullptr && datalen == sizeof(RIL_Dial)) {
-        prepare_ims_test_dial(*static_cast<const RIL_Dial*>(data), socket_id);
+        prepare_ims_voice_dial(*static_cast<const RIL_Dial*>(data), socket_id);
     }
     const int previous_poll = g_poll_slot;
     g_poll_slot = request == RIL_REQUEST_GET_CURRENT_CALLS ? static_cast<int>(socket_id) : -1;
@@ -607,9 +627,10 @@ int at_send_command_multiline(const char* command, const char* prefix,
         g_poll_slot >= 0 && g_poll_slot < SIM_COUNT && g_ims_voice_registered[g_poll_slot].load() &&
         command && strcmp(command, "AT+CLCC") == 0 && property_get_bool("ro.debuggable", false)) {
         char number[PROPERTY_VALUE_MAX] = {};
-        if (property_get("debug.x620.ims_test_number", number, "") > 0) {
+        const bool full_voice = ims_voice_enabled(g_poll_slot);
+        if (full_voice || property_get("debug.x620.ims_test_number", number, "") > 0) {
             for (auto* node = (*response)->intermediates; node; node = node->next) {
-                normalize_ims_voice(node->line, number);
+                x620::normalize_ims_voice(node->line, full_voice, number);
             }
         }
     }
@@ -726,6 +747,12 @@ void RIL_onRequestComplete(RIL_Token t, RIL_Errno e, void* response, size_t resp
             retries = it->second.retries;
             g_token_info.erase(it);
         }
+    }
+
+    if (request == kMtkSetCallIndication) {
+        delete static_cast<RingPermission*>(t);
+        RLOGI("IMS ringing permission completed on socket %d, result %d", socket_id, e);
+        return;
     }
 
     if (request == -1 && g_legacy_complete != nullptr) {
@@ -933,6 +960,10 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
         slot >= 0 && slot < SIM_COUNT) {
         g_ims_voice_registered[slot].store(false);
     }
+    if (unsolResponse == kMtkIncomingCall) {
+        on_incoming_voice(data, datalen, socket_id);
+        return;
+    }
     // Dedicated bearer activation, modification and release belong to MAL.
     if (unsolResponse >= 3034 && unsolResponse <= 3036 && g_legacy_unsol) {
         RLOGI("Forwarding dedicated bearer event %d (%zu bytes)", unsolResponse, datalen);
@@ -1017,7 +1048,10 @@ void IMS_RIL_onUnsolicitedResponse(int unsolResponse, const void* data,
                     registration[0] == 1 && (registration[1] & kMtkImsVoiceOverLte) != 0);
         }
     }
-    if (unsolResponse == 3049 && slot >= 0 && slot < SIM_COUNT &&
+    if (unsolResponse == kMtkIncomingCall) {
+        on_incoming_voice(data, datalen, socket_id);
+    }
+    if (unsolResponse == kMtkImsCallInfo && slot >= 0 && slot < SIM_COUNT &&
         g_ims_voice_registered[slot].load()) {
         RIL_onUnsolicitedResponseSocket(RIL_UNSOL_RESPONSE_CALL_STATE_CHANGED, nullptr, 0, socket_id);
     }
