@@ -1,0 +1,28 @@
+# Optional X620 lab configuration. Requires the matching EUI services.
+# The property selects the diagnostic route. It never places a call.
+on property:ro.debuggable=1 && property:init.svc.ril-daemon-mtk=running
+    start mal-daemon
+    start volte_stack
+    start volte_ua
+    start volte_imcb
+
+on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,ABSENT
+    setprop debug.x620.ims_test_number 10000
+    start x620-radio-events
+    start x620-ims-bearer
+
+service x620-radio-events /system/bin/app_process /system/bin --nice-name=x620-radio-events ImsBearerTest --radio-events
+    setenv CLASSPATH /system/framework/x620-ims-test.jar
+    class late_start
+    user radio
+    group radio
+    disabled
+    oneshot
+
+service x620-ims-bearer /system/bin/app_process /system/bin --nice-name=x620-ims-bearer ImsBearerTest --slot1
+    setenv CLASSPATH /system/framework/x620-ims-test.jar
+    class late_start
+    user system
+    group system radio inet
+    disabled
+    oneshot

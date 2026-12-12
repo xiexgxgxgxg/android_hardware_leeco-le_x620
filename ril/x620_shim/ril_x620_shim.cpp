@@ -138,6 +138,7 @@ using RilProxyTimedCbFn = void (*)(RIL_TimedCallback, void*, const struct timeva
 void* g_legacy_socket_ril = nullptr;
 RilCompleteFn g_legacy_complete = nullptr;
 RilCompleteFn g_legacy_ims_complete = nullptr;
+RilUnsolFn g_legacy_unsol = nullptr;
 RilUnsolFn g_legacy_ims_unsol = nullptr;
 int (*g_legacy_channel)(RIL_Token) = nullptr;
 RilProxyTimedCbFn g_legacy_proxy_callback = nullptr;
@@ -235,6 +236,42 @@ int shim_query_my_channel_id(RIL_Token t) {
         return g_legacy_channel(t);
     }
     return 0;
+}
+
+struct MtkAtLine {
+    MtkAtLine* next;
+    char* line;
+};
+
+struct MtkAtResponse {
+    int success;
+    char* final_response;
+    MtkAtLine* intermediates;
+};
+
+thread_local int g_poll_slot = -1;
+
+// EUI's CS parser discards CLCC modes >= 20. Expose the test call as
+// voice on the Android poll path, retaining the modem's index and state.
+void normalize_ims_voice(char* line, std::string_view number) {
+    if (!line || number.empty()) return;
+    std::string_view row(line);
+    if (row.substr(0, 6) != "+CLCC:") return;
+    const auto index_end = row.find(',', 6);
+    if (index_end == row.npos) return;
+    row.remove_prefix(index_end);
+    if (row.size() < 13 || row.substr(0, 3) != ",0," || row[3] < '0' || row[3] > '3' ||
+        row.substr(4, 4) != ",20," || (row[8] != '0' && row[8] != '1') ||
+        row.substr(9, 2) != ",\"") return;
+    row.remove_prefix(11);
+    const auto end = row.find('"');
+    if (end == row.npos || row.substr(0, end).substr(0, row.find(';')) != number) return;
+    const auto params = row.find(';');
+    if (params < end) {
+        memmove(line + index_end + 11 + params, row.data() + end, row.size() - end + 1);
+    }
+    char* mode = line + index_end + 5;
+    memmove(mode, mode + 1, strlen(mode + 1) + 1);
 }
 
 void prepare_ims_test_dial(const RIL_Dial& dial, RIL_SOCKET_ID socket_id) {
@@ -348,7 +385,10 @@ void shim_on_request(int request, void* data, size_t datalen, RIL_Token t,
     if (request == RIL_REQUEST_DIAL && data != nullptr && datalen == sizeof(RIL_Dial)) {
         prepare_ims_test_dial(*static_cast<const RIL_Dial*>(data), socket_id);
     }
+    const int previous_poll = g_poll_slot;
+    g_poll_slot = request == RIL_REQUEST_GET_CURRENT_CALLS ? static_cast<int>(socket_id) : -1;
     g_vendor_funcs->onRequest(request, data, datalen, vendor_token, socket_id);
+    g_poll_slot = previous_poll;
 }
 
 bool repack_signal_strength(const void* data, size_t datalen, RIL_SignalStrength_v10* out) {
@@ -556,6 +596,25 @@ void* load_vendor_ril() {
 }  // namespace
 
 extern "C" {
+
+int at_send_command_multiline(const char* command, const char* prefix,
+                              MtkAtResponse** response, void* channel) {
+    static const auto send = reinterpret_cast<decltype(&at_send_command_multiline)>(
+            dlsym(g_vendor_handle, "at_send_command_multiline"));
+    if (!send) return -1;
+    const int result = send(command, prefix, response, channel);
+    if (result == 0 && response && *response && (*response)->success &&
+        g_poll_slot >= 0 && g_poll_slot < SIM_COUNT && g_ims_voice_registered[g_poll_slot].load() &&
+        command && strcmp(command, "AT+CLCC") == 0 && property_get_bool("ro.debuggable", false)) {
+        char number[PROPERTY_VALUE_MAX] = {};
+        if (property_get("debug.x620.ims_test_number", number, "") > 0) {
+            for (auto* node = (*response)->intermediates; node; node = node->next) {
+                normalize_ims_voice(node->line, number);
+            }
+        }
+    }
+    return result;
+}
 
 int definePdnCtx(const MtkPdnConfiguration* config, const char* apn, int protocol,
                  int cid, int auth, const char* user, const char* password, void* channel) {
@@ -803,6 +862,8 @@ const RIL_RadioFunctions* RIL_Init(const AospRilEnv* env, int argc, char** argv)
                     dlsym(g_legacy_socket_ril, "RIL_onRequestComplete"));
             g_legacy_ims_complete = reinterpret_cast<RilCompleteFn>(
                     dlsym(g_legacy_socket_ril, "IMS_RIL_onRequestComplete"));
+            g_legacy_unsol = reinterpret_cast<RilUnsolFn>(
+                    dlsym(g_legacy_socket_ril, "RIL_onUnsolicitedResponseSocket"));
             g_legacy_ims_unsol = reinterpret_cast<RilUnsolFn>(
                     dlsym(g_legacy_socket_ril, "IMS_RIL_onUnsolicitedResponse"));
             g_legacy_channel = reinterpret_cast<int (*)(RIL_Token)>(
@@ -871,6 +932,12 @@ void RIL_onUnsolicitedResponseSocket(int unsolResponse, const void* data,
          unsolResponse == RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED) &&
         slot >= 0 && slot < SIM_COUNT) {
         g_ims_voice_registered[slot].store(false);
+    }
+    // Dedicated bearer activation, modification and release belong to MAL.
+    if (unsolResponse >= 3034 && unsolResponse <= 3036 && g_legacy_unsol) {
+        RLOGI("Forwarding dedicated bearer event %d (%zu bytes)", unsolResponse, datalen);
+        g_legacy_unsol(unsolResponse, data, datalen, socket_id);
+        return;
     }
     if (unsolResponse >= 3000) {
         return;
@@ -949,6 +1016,10 @@ void IMS_RIL_onUnsolicitedResponse(int unsolResponse, const void* data,
             g_ims_voice_registered[slot].store(
                     registration[0] == 1 && (registration[1] & kMtkImsVoiceOverLte) != 0);
         }
+    }
+    if (unsolResponse == 3049 && slot >= 0 && slot < SIM_COUNT &&
+        g_ims_voice_registered[slot].load()) {
+        RIL_onUnsolicitedResponseSocket(RIL_UNSOL_RESPONSE_CALL_STATE_CHANGED, nullptr, 0, socket_id);
     }
     if (g_legacy_ims_unsol != nullptr) {
         g_legacy_ims_unsol(unsolResponse, data, datalen, socket_id);

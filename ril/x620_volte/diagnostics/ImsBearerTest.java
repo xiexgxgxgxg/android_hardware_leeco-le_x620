@@ -17,6 +17,9 @@ import android.os.Messenger;
 import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.os.SystemProperties;
+import android.telephony.SubscriptionInfo;
+
+import com.android.internal.telephony.ISub;
 
 import java.io.DataInputStream;
 import java.io.FileOutputStream;
@@ -40,7 +43,12 @@ public final class ImsBearerTest {
         if (args.length != 1 || !SystemProperties.getBoolean("ro.debuggable", false)) {
             throw new IllegalArgumentException("Expected the LTE subscription ID on a debug build");
         }
-        int subscription = Integer.parseInt(args[0]);
+        if ("--radio-events".equals(args[0])) {
+            drainRadioEvents();
+            return;
+        }
+        int subscription = "--slot1".equals(args[0])
+                ? firstSubscription() : Integer.parseInt(args[0]);
         IConnectivityManager connectivity = IConnectivityManager.Stub.asInterface(
                 ServiceManager.getService("connectivity"));
         HandlerThread callbacks = new HandlerThread("ImsBearerCallbacks");
@@ -53,6 +61,32 @@ public final class ImsBearerTest {
                     connectivity, callbacks, subscription);
         } finally {
             callbacks.quitSafely();
+        }
+    }
+
+    private static int firstSubscription() throws Exception {
+        ISub subscriptions = ISub.Stub.asInterface(ServiceManager.getService("isub"));
+        for (int attempt = 0; attempt < 45; attempt++) {
+            SubscriptionInfo info = subscriptions.getActiveSubscriptionInfoForSimSlotIndex(
+                    0, "android", null);
+            if (info != null && SystemProperties.get("gsm.network.type").startsWith("LTE")) {
+                return info.getSubscriptionId();
+            }
+            Thread.sleep(1000);
+        }
+        throw new IOException("No active LTE subscription in slot 1");
+    }
+
+    // EUI only forwards dedicated bearer events to MAL while the legacy
+    // framework socket has a reader. Android 11 handles requests through HIDL.
+    // Run as radio, drain only, never submit requests or log the payload.
+    private static void drainRadioEvents() throws IOException {
+        try (LocalSocket socket = new LocalSocket()) {
+            socket.connect(new LocalSocketAddress("rild", LocalSocketAddress.Namespace.RESERVED));
+            byte[] buffer = new byte[4096];
+            while (socket.getInputStream().read(buffer) != -1) {
+                // The RIL sends a separate copy directly to MAL.
+            }
         }
     }
 
