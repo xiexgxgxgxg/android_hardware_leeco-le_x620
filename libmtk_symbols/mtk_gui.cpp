@@ -38,10 +38,13 @@ extern "C" void _ZN7android18BufferItemConsumer7setNameERKNS_7String8E(
     consumer->setName(name);
 }
 
-extern "C" android::status_t _ZN7android6Thread3runEPKcij(
+extern "C" android::status_t x620_camera_thread_run(
         android::Thread* thread, const char* name, int32_t priority, size_t stackSize) {
     using Run = android::status_t (*)(android::Thread*, const char*, int32_t, size_t);
-    static const auto run = reinterpret_cast<Run>(
-            dlsym(RTLD_NEXT, "_ZN7android6Thread3runEPKcij"));
+    // libutils may already precede this shim when the camera HAL loads it
+    // via DT_NEEDED. Resolve the implementation in libutils itself.
+    static void* const utils = dlopen("libutils.so", RTLD_NOW | RTLD_LOCAL);
+    static const auto run = utils ? reinterpret_cast<Run>(
+            dlsym(utils, "_ZN7android6Thread3runEPKcij")) : nullptr;
     return run ? run(thread, name ? name : "MtkCamera", priority, stackSize) : android::NO_INIT;
 }

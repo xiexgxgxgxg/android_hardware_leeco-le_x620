@@ -65,3 +65,7 @@ int property_get(const char* key, char* value, const char* default_value) {
     value[0] = '\0';
     return 0;
 }
+
+// The EUI data manager must use the interface-aware lookup even when
+// libcutils is already loaded before the compatibility library.
+extern __typeof__(property_get) x620_ims_property_get __attribute__((alias("property_get")));

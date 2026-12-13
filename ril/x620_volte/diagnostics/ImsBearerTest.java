@@ -14,6 +14,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Message;
 import android.os.Messenger;
+import android.os.Process;
 import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.os.SystemProperties;
@@ -33,7 +34,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 
-/** On-device diagnostic client for the EUI MAL socket on the LTE subscription. */
+/** IMS bearer client for the EUI MAL socket on the LTE subscription. */
 public final class ImsBearerTest {
     private static final int IMS_ENABLE = 900003;
     private static final int IMS_BEARER_REQUEST = 900008;
@@ -43,8 +44,13 @@ public final class ImsBearerTest {
     private static final int IMS_PUBLIC_IDENTITY = 900401;
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1 || !SystemProperties.getBoolean("ro.debuggable", false)) {
-            throw new IllegalArgumentException("Expected the LTE subscription ID on a debug build");
+        if (args.length != 1) {
+            throw new IllegalArgumentException("Expected a single IMS client mode");
+        }
+        boolean initClient = ("--primary".equals(args[0]) && Process.myUid() == Process.SYSTEM_UID)
+                || ("--radio-events".equals(args[0]) && Process.myUid() == Process.PHONE_UID);
+        if (!initClient && !SystemProperties.getBoolean("ro.debuggable", false)) {
+            throw new SecurityException("Expected the system or radio IMS service");
         }
         int slot = primarySlot();
         if ("--radio-events".equals(args[0])) {

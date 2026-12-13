@@ -1,0 +1,8 @@
+{
+    global:
+        android_log_format_new;
+        android_log_formatFromString;
+        android_log_formatLogLine;
+        android_log_setPrintFormat;
+    local: *;
+};

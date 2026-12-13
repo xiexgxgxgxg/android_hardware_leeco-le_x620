@@ -1,55 +1,55 @@
-# Optional X620 lab configuration. Requires the matching EUI services.
-# The property selects the diagnostic route. It never places a call.
-on property:ro.debuggable=1 && property:init.svc.ril-daemon-mtk=running
+# Keep the IMS bearer and the legacy RIL event reader on the active LTE SIM.
+on property:ro.mtk_volte_support=1 && property:init.svc.ril-daemon-mtk=running
     start mal-daemon
     start volte_stack
     start volte_ua
     start volte_imcb
 
 # The EUI radio uses ril.mal to close and reopen MAL around ESIMMAP.
-on property:ro.debuggable=1 && property:ril.mal=0
+on property:ro.mtk_volte_support=1 && property:ril.mal=0
     stop x620-radio-events
-    setprop debug.x620.ims_voice 0
+    setprop ril.x620.ims_voice 0
     stop x620-ims-bearer
     stop volte_imcb
     stop volte_ua
     stop volte_stack
     stop mal-daemon
 
-on property:ro.debuggable=1 && property:ril.mal=1
+on property:ro.mtk_volte_support=1 && property:ril.mal=1
     setprop ril.mal.flag 0
     start mal-daemon
     start volte_stack
     start volte_ua
     start volte_imcb
 
-on property:ro.debuggable=1 && property:gsm.sim.state=*
+on property:ro.mtk_volte_support=1 && property:gsm.sim.state=*
     stop x620-ims-bearer
     stop x620-radio-events
-    setprop debug.x620.ims_voice 0
+    setprop ril.x620.ims_voice 0
 
-on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,ABSENT
-    setprop debug.x620.ims_voice 1
+on property:ro.mtk_volte_support=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,ABSENT
+    setprop ril.x620.ims_voice 1
     start x620-radio-events
     start x620-ims-bearer
 
-on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim.state=ABSENT,LOADED
-    setprop debug.x620.ims_voice 1
+on property:ro.mtk_volte_support=1 && property:sys.boot_completed=1 && property:gsm.sim.state=ABSENT,LOADED
+    setprop ril.x620.ims_voice 1
     start x620-radio-events
     start x620-ims-bearer
 
-on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,LOADED
-    setprop debug.x620.ims_voice 1
+on property:ro.mtk_volte_support=1 && property:sys.boot_completed=1 && property:gsm.sim.state=LOADED,LOADED
+    setprop ril.x620.ims_voice 1
     start x620-radio-events
     start x620-ims-bearer
 
 # A capability switch can finish without another SIM-state notification.
-on property:ro.debuggable=1 && property:sys.boot_completed=1 && property:ril.mal=1 && property:gsm.sim.state=LOADED,LOADED
-    setprop debug.x620.ims_voice 1
+on property:ro.mtk_volte_support=1 && property:sys.boot_completed=1 && property:ril.mal=1 && property:gsm.sim.state=LOADED,LOADED
+    setprop ril.x620.ims_voice 1
     start x620-radio-events
     start x620-ims-bearer
 
 service x620-radio-events /system/bin/app_process /system/bin --nice-name=x620-radio-events ImsBearerTest --radio-events
+    seclabel u:r:x620_ims_client:s0
     setenv CLASSPATH /system/framework/x620-ims-test.jar
     class late_start
     user radio
@@ -58,6 +58,7 @@ service x620-radio-events /system/bin/app_process /system/bin --nice-name=x620-r
     oneshot
 
 service x620-ims-bearer /system/bin/app_process /system/bin --nice-name=x620-ims-bearer ImsBearerTest --primary
+    seclabel u:r:x620_ims_client:s0
     setenv CLASSPATH /system/framework/x620-ims-test.jar
     class late_start
     user system

@@ -10,3 +10,13 @@ cc_library_shared {
     cflags: ["-Wall", "-Wextra", "-Werror", "-fno-builtin"],
     shared_libs: ["libdl"],
 }
+
+java_library {
+    name: "x620-ims-test",
+    srcs: ["diagnostics/ImsBearerTest.java"],
+    libs: ["telephony-common"],
+    installable: true,
+    dex_preopt: {
+        enabled: false,
+    },
+}

@@ -55,3 +55,19 @@ LOCAL_SRC_FILES := mtk_xlog.cpp
 LOCAL_SHARED_LIBRARIES := liblog
 LOCAL_MULTILIB := both
 include $(BUILD_SHARED_LIBRARY)
+
+# The legacy MTK logger uses four liblog functions private to static clients.
+include $(CLEAR_VARS)
+LOCAL_MODULE := libx620_logprint
+LOCAL_MULTILIB := 32
+LOCAL_WHOLE_STATIC_LIBRARIES := liblog
+LOCAL_LDFLAGS := -Wl,--version-script,$(LOCAL_PATH)/logprint.map
+LOCAL_ADDITIONAL_DEPENDENCIES := $(LOCAL_PATH)/logprint.map
+include $(BUILD_SHARED_LIBRARY)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := libx620_display_compat
+LOCAL_MULTILIB := 64
+LOCAL_SRC_FILES := display_compat.cpp
+LOCAL_SHARED_LIBRARIES := libgui libbinder libutils
+include $(BUILD_SHARED_LIBRARY)

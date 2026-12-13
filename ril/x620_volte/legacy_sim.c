@@ -28,3 +28,6 @@ int snprintf(char* buffer, size_t length, const char* format, ...) {
     va_end(args);
     return result;
 }
+
+// Explicit import for libmal_simmngr when init starts MAL in a new domain.
+extern __typeof__(snprintf) x620_sim_snprintf __attribute__((alias("snprintf")));

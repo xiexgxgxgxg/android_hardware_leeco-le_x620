@@ -266,8 +266,9 @@ bool ims_voice_enabled(int slot) {
     const int owner = property_get_int32("persist.radio.simswitch", 1);
     return slot >= 0 && slot < SIM_COUNT && slot == x620::primary_slot(state, owner) &&
            !property_get_bool("ril.mal.flag", false) &&
-           property_get_bool("ro.debuggable", false) &&
-           property_get_bool("debug.x620.ims_voice", false);
+           property_get_bool("ril.x620.ims_voice", false) &&
+           (!property_get_bool("ro.debuggable", false) ||
+            property_get_bool("debug.x620.ims_voice", true));
 }
 
 // Vendor request 2086 permits ringing. Only the Android dialer issues ANSWER.
@@ -310,12 +311,12 @@ void prepare_ims_voice_dial(const RIL_Dial& dial, RIL_SOCKET_ID socket_id) {
         return;
     }
 
-    if (!property_get_bool("ro.debuggable", false)) return;
     if (ims_voice_enabled(slot)) {
         if (!x620::ordinary_number(dial.address)) return;
     } else {
         char number[PROPERTY_VALUE_MAX] = {};
-        if (!property_get("debug.x620.ims_test_number", number, "") ||
+        if (!property_get_bool("ro.debuggable", false) ||
+            !property_get("debug.x620.ims_test_number", number, "") ||
             strcmp(dial.address, number) != 0) return;
     }
 
@@ -702,10 +703,11 @@ int at_send_command_multiline(const char* command, const char* prefix,
     const int result = send(command, prefix, response, channel);
     if (result == 0 && response && *response && (*response)->success &&
         g_poll_slot >= 0 && g_poll_slot < SIM_COUNT && g_ims_voice_registered[g_poll_slot].load() &&
-        command && strcmp(command, "AT+CLCC") == 0 && property_get_bool("ro.debuggable", false)) {
+        command && strcmp(command, "AT+CLCC") == 0) {
         char number[PROPERTY_VALUE_MAX] = {};
         const bool full_voice = ims_voice_enabled(g_poll_slot);
-        if (full_voice || property_get("debug.x620.ims_test_number", number, "") > 0) {
+        if (full_voice || (property_get_bool("ro.debuggable", false) &&
+                           property_get("debug.x620.ims_test_number", number, "") > 0)) {
             for (auto* node = (*response)->intermediates; node; node = node->next) {
                 x620::normalize_ims_voice(node->line, full_voice, number,
                                            node == (*response)->intermediates && !node->next);
